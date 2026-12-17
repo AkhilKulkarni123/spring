@@ -124,6 +124,14 @@ public class PersonDetailsService implements UserDetailsService {  // "implement
         });
     }
 
+    /** Takes a mentor's approval for a project back (see {@link Person#removeApprovedCapstone}). */
+    public void removeCapstoneMentor(Long personId, String project, String deciderUid) {
+        applyCapstoneChange(personJpaRepository.findByIdForCapstoneChange(personId), person -> {
+            person.removeApprovedCapstone(project, deciderUid);
+            return null;
+        });
+    }
+
     private <T> T applyCapstoneChange(Person person, Function<Person, T> change) {
         if (person == null) {
             throw new IllegalArgumentException("Person not found.");
@@ -154,6 +162,28 @@ public class PersonDetailsService implements UserDetailsService {  // "implement
             });
         }
         return names;
+    }
+
+    /**
+     * Approved mentors for the Teacher/Admin table, with no email or uid. A mentor who has lost ROLE_MENTOR is
+     * still listed, because the teacher needs to be able to remove them.
+     */
+    @Transactional(readOnly = true)
+    public List<Map<String, Object>> approvedCapstoneMentors() {
+        List<Map<String, Object>> approved = new ArrayList<>();
+        for (Person person : personJpaRepository.findByCapstoneMentoringIsNotNull()) {
+            person.getCapstoneMentoring().forEach((project, entry) -> {
+                if (Person.CAPSTONE_APPROVED.equals(entry.get("status"))) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("personId", person.getId());
+                    row.put("mentor", person.getName());
+                    row.put("project", project);
+                    row.put("approvedAt", entry.get("updatedAt"));
+                    approved.add(row);
+                }
+            });
+        }
+        return approved;
     }
 
     /** Pending requests for the Teacher/Admin table, with no email or uid. */

@@ -38,6 +38,19 @@ public class CapstoneMentorGroups {
     public record Outcome(Status status, String group, String warning) {
     }
 
+    /**
+     * What happened to the mentor's place in the chat after their approval was taken back: they were taken out,
+     * were not in it, or stay because another project they are approved for uses the same group. NOT_REMOVED means
+     * they may still be in it, and the warning says why.
+     */
+    public enum RemovalStatus {
+        REMOVED, NOT_IN, KEPT, NOT_REMOVED
+    }
+
+    /** The result of taking one approval back: the group's name when there is one, and a sentence when not removed. */
+    public record Removal(RemovalStatus status, String group, String warning) {
+    }
+
     private final CapstoneGroupMap groupMap;
     private final GroupsJpaRepository groupsRepository;
     private final PersonJpaRepository personRepository;
@@ -102,6 +115,79 @@ public class CapstoneMentorGroups {
         groupsRepository.save(group);
         log.info("Capstone mentor added to the team chat: project={} group={}", project, name);
         return new Outcome(Status.ADDED, name, null);
+    }
+
+    /**
+     * Call after the approval has been taken back. Takes the mentor out of the project's group chat, so they stop
+     * reading it. They stay when they are still approved for another project that uses the same group.
+     *
+     * <p>Like {@link #addApprovedMentor}, nothing here undoes the change that was saved: a problem is a warning.
+     *
+     * @param mentorId the mentor whose approval was taken back
+     * @param project the project's permalink
+     * @param deciderUid the teacher or admin who took it back, who is the one removing the mentor
+     */
+    @Transactional
+    public Removal removeMentor(Long mentorId, String project, String deciderUid) {
+        Person mentor = mentorId == null ? null : personRepository.findById(mentorId).orElse(null);
+        if (mentor == null) {
+            return notRemoved(null, "The mentor could not be found, so no chat group was changed.", project);
+        }
+        String who = mentor.getName() == null ? "The mentor" : mentor.getName();
+
+        Optional<String> groupName = groupMap.groupFor(project);
+        if (groupName.isEmpty()) {
+            return new Removal(RemovalStatus.NOT_IN, null, null);
+        }
+        String name = groupName.get();
+        if (approvedForAnotherProjectIn(mentor, project, name)) {
+            return new Removal(RemovalStatus.KEPT, name, null);
+        }
+
+        Groups group;
+        try {
+            group = groupsRepository.findByName(name).orElse(null);
+        } catch (IncorrectResultSizeDataAccessException several) {
+            return notRemoved(name, "More than one group is named \"" + name + "\", so " + who
+                    + " was not taken out of one. Remove them in Messages.", project);
+        }
+        if (group == null) {
+            return new Removal(RemovalStatus.NOT_IN, name, null);
+        }
+
+        List<Person> members = group.getGroupMembers();
+        Optional<Person> inGroup = members.stream()
+                .filter(member -> java.util.Objects.equals(member.getId(), mentor.getId())).findFirst();
+        if (inGroup.isEmpty()) {
+            return new Removal(RemovalStatus.NOT_IN, name, null);
+        }
+        Person decider = deciderUid == null ? null : personRepository.findByUid(deciderUid);
+        Optional<MentorRules.Refusal> refusal = MentorRules.removeMember(decider, mentor, members);
+        if (refusal.isPresent()) {
+            return notRemoved(name, who + " was not taken out of \"" + name + "\": " + refusal.get().message()
+                    + " Remove them in Messages.", project);
+        }
+
+        group.removePerson(inGroup.get());
+        groupsRepository.save(group);
+        log.info("Capstone mentor taken out of the team chat: project={} group={}", project, name);
+        return new Removal(RemovalStatus.REMOVED, name, null);
+    }
+
+    /** Whether the mentor is approved for a project other than this one whose chat is the same group. */
+    private boolean approvedForAnotherProjectIn(Person mentor, String project, String groupName) {
+        if (mentor.getCapstoneMentoring() == null) {
+            return false;
+        }
+        return mentor.getCapstoneMentoring().entrySet().stream()
+                .filter(entry -> !entry.getKey().equals(project))
+                .filter(entry -> Person.CAPSTONE_APPROVED.equals(entry.getValue().get("status")))
+                .anyMatch(entry -> groupMap.groupFor(entry.getKey()).filter(groupName::equals).isPresent());
+    }
+
+    private static Removal notRemoved(String group, String warning, String project) {
+        log.warn("Capstone mentor not taken out of a chat group (project={}): {}", project, warning);
+        return new Removal(RemovalStatus.NOT_REMOVED, group, warning);
     }
 
     private static Outcome notAdded(String group, String warning, String project) {

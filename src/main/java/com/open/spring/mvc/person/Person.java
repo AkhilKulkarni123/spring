@@ -395,6 +395,18 @@ public class Person extends Submitter implements Comparable<Person> {
         decideCapstone(project, deciderUid, CAPSTONE_DENIED);
     }
 
+    /**
+     * Takes an approval back. The project becomes Denied, which the mentor sees as "Not approved" with the choice to
+     * apply again, so a teacher decides again if they do.
+     */
+    public void removeApprovedCapstone(String project, String deciderUid) {
+        if (deciderUid == null || deciderUid.equals(uid)) {
+            throw new IllegalStateException("You cannot decide your own request.");
+        }
+        requireCapstoneStatus(project, "This mentor is not approved for that project.", CAPSTONE_APPROVED);
+        putCapstone(project, CAPSTONE_DENIED, deciderUid);
+    }
+
     /** Clears Interested and Skipped only, and returns how many projects changed. */
     public int resetCapstoneChoices() {
         if (capstoneMentoring == null) {
