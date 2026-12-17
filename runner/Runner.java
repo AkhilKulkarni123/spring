@@ -12,6 +12,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
+
 public class Runner {
 
     private static final int PORT = Integer.parseInt(System.getenv().getOrDefault("RUNNER_PORT", "8592"));
@@ -78,62 +81,60 @@ public class Runner {
             Files.writeString(javaFile, code);
 
             // Compile
-            Result compiled = execute(
-                    new ProcessBuilder("javac", javaFile.toString())
-                            .directory(tempDir.toFile())
-            );
+			JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+			if (compiler == null) {
+				throw new IllegalStateException(
+					"Java compiler unavailable. Make sure you're running a JDK."
+				);
+			}
+			int result = compiler.run(
+					null,
+					null,
+					null,
+					"-d",
+					tempDir.toString(),
+					javaFile.toString()
+				);
 
-            if (!compiled.finished()) {
-                sendResponse(
-                        exchange,
-                        200,
-                        "{\"output\":\"Compilation timed out.\"}"
-                );
+			if (result != 0) {
+				sendResponse(
+					exchange,
+					200,
+					jsonOutput("Compilation error (exit code " + result + ").")
+				);
 
-                return;
-            }
+				return;
+			} 
 
-            if (compiled.exitCode() != 0) {
-                sendResponse(
-                        exchange,
-                        200,
-                        jsonOutput("Compilation error:\n" + compiled.output())
-                );
+			// Run
+			Result ran = execute(
+				new ProcessBuilder(
+					"java",
+					"-cp",
+					tempDir.toString(),
+					className
+				).directory(tempDir.toFile())
+			);
 
-                return;
-            }
+			if (!ran.finished()) {
+				sendResponse(
+					exchange,
+					200,
+					jsonOutput(
+						"Execution timed out (" +
+						(TIMEOUT_MS / 1000) +
+						"s limit)."
+					)
+				);
 
-            // Run
-            Result ran = execute(
-                    new ProcessBuilder(
-                            "java",
-                            "-cp",
-                            tempDir.toString(),
-                            className
-                    )
-                            .directory(tempDir.toFile())
-            );
+				return;
+			}
 
-            if (!ran.finished()) {
-                sendResponse(
-                        exchange,
-                        200,
-                        jsonOutput(
-                                "Execution timed out (" +
-                                (TIMEOUT_MS / 1000) +
-                                "s limit)."
-                        )
-                );
-
-                return;
-            }
-
-            sendResponse(
-                    exchange,
-                    200,
-                    jsonOutput(ran.output())
-            );
-
+			sendResponse(
+				exchange,
+				200,
+				jsonOutput(ran.output())
+			);
         } catch (Exception e) {
 
             sendResponse(
