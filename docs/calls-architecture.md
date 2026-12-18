@@ -212,7 +212,8 @@ it only passes small JSON messages. All of it is in memory: a restart ends every
 | `join {token}` | Uses up the pass (it must be this person's, for this room, and unexpired: else 403 `PASS_REJECTED`), checks the room isn't full (403 `ROOM_FULL`), and hands the join to `CallConnectionService.joined`, as a Galène join. If that sends the connection straight back out (removed, paused, waiting for a teacher), the answer is 403 with that reason and no other page hears of it. Otherwise 200 `{connection, identity, inbox, peers, people, heartbeatSeconds}`, and every other page gets `peer-joined`. |
 | `hello {connection}` | Sends `{"type":"hello"}` to the page's inbox, so the page knows its subscription works before it calls anyone. |
 | `signal {connection, to, signal}` | Passes `{description}` or `{candidate}` (at most 64 KB) to another page in the same call, as `{type:"signal", from, identity, signal}`. 400 `invalid_signal`, 404 `PEER_NOT_FOUND`. |
-| `state {connection, muted, camera, screen}` | Keeps and forwards whether the page is muted and the ids of its camera and screen streams (only those keys; ids must look like stream ids). |
+| `state {connection, muted, camera, screen, hand}` | Keeps and forwards whether the page is muted, the ids of its camera and screen streams, and whether its hand is raised (only those keys; ids must look like stream ids). |
+| `react {connection, reaction}` | Passes a reaction (`thumbs_up`, `clap`, `heart`, `laugh`, `party` or `wow`: `MeshRelay.REACTIONS`, the same keys as Pages' `data/calls.yml`) to the others as `{type:"reaction", connection, identity, reaction}`. 400 `invalid_reaction` for another word; one sooner than 300 ms after the page's last is dropped quietly, so nobody floods the call. |
 | `beat {connection}` | The page is still there. Spring checks every `heartbeat-seconds`; a page silent for three of them is sent out with `REJOIN` and has left. |
 | `leave {connection}` | The page left (Leave, or `keepalive` as the tab closes). |
 
@@ -221,7 +222,7 @@ person's own (404 `NOT_IN_CALL` otherwise), so nobody can speak for someone else
 
 Pages hear Spring on the chat socket (`/ws-chat`), each on its own inbox, `/topic/call-mesh/<inbox>`:
 `people` (the room's people, from `CallDirectory`), `peer-joined`, `peer-left`, `state`, `signal`,
-`hello` and `kicked` (`{reason}`: Spring's reason, as a Galène kick's message). An inbox is 24 random
+`reaction`, `hello` and `kicked` (`{reason}`: Spring's reason, as a Galène kick's message). An inbox is 24 random
 bytes Spring hands only to the page that joined, the socket refuses wildcard subscriptions and any
 client SEND to a topic (`DirectMessageTopicGuard`), so nobody else can read or fake what reaches it.
 
@@ -325,7 +326,7 @@ On SQLite, Hibernate reports a unique-key failure as `JpaSystemException`; on My
 ```
 
 - `CallMeshHttpTest`: mesh calls over the real services: the pass, joining and who hears it, passing
-  signals, what a page sends, leaving and going silent, a full call, and Spring sending pages out
+  signals, what a page sends (a raised hand too), reactions and their limit, leaving and going silent, a full call, and Spring sending pages out
   (removed, the safety rules, a refused join, the end of the call, a restart). `CallTestStore.mesh()`
   wires the real `MeshRelay` and records every frame it sends.
 

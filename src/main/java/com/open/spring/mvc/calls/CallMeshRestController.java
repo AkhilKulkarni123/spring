@@ -33,7 +33,9 @@ public class CallMeshRestController {
 
     public record SignalRequest(String connection, String to, JsonNode signal) {}
 
-    public record StateRequest(String connection, Boolean muted, String camera, String screen) {}
+    public record StateRequest(String connection, Boolean muted, String camera, String screen, Boolean hand) {}
+
+    public record ReactionRequest(String connection, String reaction) {}
 
     private final CallApiRestController calls;
     private final CallRoomService rooms;
@@ -99,12 +101,22 @@ public class CallMeshRestController {
         return ResponseEntity.noContent().build();
     }
 
-    /** POST .../state {connection, muted, camera, screen} - 204; the others get it to draw this page's tile. */
+    /** POST .../state {connection, muted, camera, screen, hand} - 204; the others get it to draw this page's tile. */
     @PostMapping("/state")
     public ResponseEntity<Void> state(@PathVariable long id, @RequestBody StateRequest body,
             Authentication authentication, HttpServletRequest request) {
         Caller caller = caller(id, authentication, request);
-        relay.state(caller.room(), caller.identity(), body.connection(), body.muted(), body.camera(), body.screen());
+        relay.state(caller.room(), caller.identity(), body.connection(), body.muted(), body.camera(), body.screen(),
+                body.hand());
+        return ResponseEntity.noContent().build();
+    }
+
+    /** POST .../react {connection, reaction} - 204; the others get {type: reaction}. 400 invalid_reaction. */
+    @PostMapping("/react")
+    public ResponseEntity<Void> react(@PathVariable long id, @RequestBody ReactionRequest body,
+            Authentication authentication, HttpServletRequest request) {
+        Caller caller = caller(id, authentication, request);
+        relay.react(caller.room(), caller.identity(), body.connection(), body.reaction());
         return ResponseEntity.noContent().build();
     }
 

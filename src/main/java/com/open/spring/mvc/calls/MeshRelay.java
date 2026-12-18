@@ -49,6 +49,10 @@ public class MeshRelay implements CallMedia {
     static final String TOPIC = "/topic/call-mesh/";
     /** The largest offer, answer or candidate Spring passes on; a real one is a few kilobytes. */
     static final int MAX_SIGNAL_CHARS = 64 * 1024;
+    /** The reactions a page may send (the page draws each as an emoji). */
+    static final Set<String> REACTIONS = Set.of("thumbs_up", "clap", "heart", "laugh", "party", "wow");
+    /** The least time between two reactions from one page. */
+    static final Duration REACTION_GAP = Duration.ofMillis(300);
 
     private static final Logger logger = LoggerFactory.getLogger(MeshRelay.class);
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -67,6 +71,7 @@ public class MeshRelay implements CallMedia {
         final String identity;
         final String inbox;
         Instant lastSeen;
+        Instant lastReaction = Instant.EPOCH;
         Map<String, Object> state = Map.of();
 
         Connection(String id, String identity, String inbox, Instant lastSeen) {
@@ -286,14 +291,17 @@ public class MeshRelay implements CallMedia {
     }
 
     /**
-     * What the page sends, for the others to show: whether its microphone is muted, and the ids of its
-     * camera and screen streams, so theirs can tell the two apart. Only those three keys are kept.
+     * What the page sends, for the others to show: whether its microphone is muted, the ids of its
+     * camera and screen streams, so theirs can tell the two apart, and whether its hand is raised.
+     * Only those four keys are kept.
      */
-    public void state(String room, String identity, String connection, Boolean muted, String camera, String screen) {
+    public void state(String room, String identity, String connection, Boolean muted, String camera, String screen,
+            Boolean hand) {
         Map<String, Object> state = new LinkedHashMap<>();
         state.put("muted", Boolean.TRUE.equals(muted));
         state.put("camera", streamId(camera));
         state.put("screen", streamId(screen));
+        state.put("hand", Boolean.TRUE.equals(hand));
         List<String> others;
         synchronized (this) {
             Connection self = touch(room, identity, connection);
@@ -304,6 +312,33 @@ public class MeshRelay implements CallMedia {
         frame.put("type", "state");
         frame.put("connection", connection);
         frame.put("state", state);
+        others.forEach(inbox -> deliver(inbox, frame));
+    }
+
+    /**
+     * A reaction (one of REACTIONS) from the page, shown for a moment on its tile by everyone else.
+     * 400 invalid_reaction for any other word; one sent sooner than REACTION_GAP after the page's
+     * last is dropped, so nobody can flood the others.
+     */
+    public void react(String room, String identity, String connection, String reaction) {
+        if (reaction == null || !REACTIONS.contains(reaction)) {
+            throw new CallException(HttpStatus.BAD_REQUEST, "invalid_reaction");
+        }
+        List<String> others;
+        synchronized (this) {
+            Connection self = touch(room, identity, connection);
+            Instant now = clock.instant();
+            if (now.isBefore(self.lastReaction.plus(REACTION_GAP))) {
+                return;
+            }
+            self.lastReaction = now;
+            others = rooms.get(room).connections.values().stream().filter(c -> c != self).map(c -> c.inbox).toList();
+        }
+        Map<String, Object> frame = new LinkedHashMap<>();
+        frame.put("type", "reaction");
+        frame.put("connection", connection);
+        frame.put("identity", identity);
+        frame.put("reaction", reaction);
         others.forEach(inbox -> deliver(inbox, frame));
     }
 

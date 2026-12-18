@@ -292,7 +292,7 @@ class CallMeshHttpTest {
         Page second = join(niko);
 
         mesh("state", niko, "{\"connection\":\"" + second.connection()
-                + "\",\"muted\":true,\"camera\":\"{abc-123}\",\"screen\":\"<script>\"}")
+                + "\",\"muted\":true,\"camera\":\"{abc-123}\",\"screen\":\"<script>\",\"hand\":true,\"extra\":1}")
                 .andExpect(status().isNoContent());
 
         List<JsonNode> toFirst = framesTo(first);
@@ -302,9 +302,40 @@ class CallMeshHttpTest {
         assertTrue(state.get("state").get("muted").asBoolean());
         assertEquals("{abc-123}", state.get("state").get("camera").asText());
         assertTrue(state.get("state").get("screen").isNull());
+        assertTrue(state.get("state").get("hand").asBoolean());
+        assertEquals(4, state.get("state").size());
         // A page joining later gets it with the peers.
         mesh("join", teacher, "{\"token\":\"" + token(teacher) + "\"}")
                 .andExpect(jsonPath("$.peers[1].state.muted").value(true));
+    }
+
+    @Test
+    void aReactionReachesTheOthersButNotTooOftenAndOnlyKnownOnes() throws Exception {
+        Page first = join(ada);
+        Page second = join(niko);
+        String from = "{\"connection\":\"" + second.connection() + "\",\"reaction\":";
+
+        mesh("react", niko, from + "\"clap\"}").andExpect(status().isNoContent());
+        JsonNode reaction = framesTo(first).get(framesTo(first).size() - 1);
+        assertEquals("reaction", reaction.get("type").asText());
+        assertEquals(second.connection(), reaction.get("connection").asText());
+        assertEquals(CallTestStore.identityOf("niko"), reaction.get("identity").asText());
+        assertEquals("clap", reaction.get("reaction").asText());
+        assertFalse(typesTo(second).contains("reaction"));
+
+        // Too soon after the last one: dropped, quietly.
+        mesh("react", niko, from + "\"heart\"}").andExpect(status().isNoContent());
+        assertEquals(1, typesTo(first).stream().filter("reaction"::equals).count());
+        store.scheduler.advance(MeshRelay.REACTION_GAP);
+        mesh("react", niko, from + "\"heart\"}").andExpect(status().isNoContent());
+        assertEquals(2, typesTo(first).stream().filter("reaction"::equals).count());
+
+        mesh("react", niko, from + "\"<img>\"}")
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.reason").value("invalid_reaction"));
+        mesh("react", ada, from + "\"clap\"}")
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.reason").value("NOT_IN_CALL"));
     }
 
     // ---- leaving ----
