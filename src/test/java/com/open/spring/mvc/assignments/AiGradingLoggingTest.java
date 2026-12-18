@@ -17,18 +17,39 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class AiGradingLoggingTest {
+    @Test void exhaustionExplainsSkippedProvidersAtWarnWithoutPublishingCredentialsOrWork() {
+        var client = mock(AiProviderClient.class);
+        var connections = mock(AiConnectionService.class);
+        when(client.isConfigured(any())).thenReturn(true);
+        when(connections.credential(1, AiProvider.gemini)).thenReturn(Optional.of("PRIVATE_KEY"));
+        when(client.generate(any(), any(), any()))
+            .thenThrow(new AiProviderFailure(true, "PRIVATE_ERROR", 402));
+        var router = new AiGradingRouter(connections, client, "PRIVATE_KEY", "PRIVATE_GROQ");
+        try (var logs = new Capture(AiGradingRouter.class)) {
+            logs.logger.setLevel(Level.WARN);
+            assertThrows(AiProviderFailure.class, () -> router.generate(AiPrompt.grading("PRIVATE_WORK", 9), student(1L, "alice")));
+            String output = logs.output();
+            assertTrue(output.contains("httpStatus=402"));
+            assertTrue(output.contains("source=personal provider=groq reason=key_missing"));
+            assertTrue(output.contains("source=system provider=gemini reason=duplicate_credential"));
+            assertTrue(output.contains("source=system provider=groq reason=output_budget_exceeded"));
+            assertFalse(output.contains("PRIVATE_"));
+        }
+    }
+
     @Test void providerDiagnosticsExposeStatusAndSourceNotKeysPromptsOrExceptionMessages() {
         var client = mock(AiProviderClient.class); var connections = mock(AiConnectionService.class);
         var author = student(1L, "alice");
         when(client.isConfigured(any())).thenReturn(true);
         when(connections.credential(1, AiProvider.gemini)).thenReturn(Optional.of("PRIVATE_KEY"));
         when(connections.credential(1, AiProvider.groq)).thenReturn(Optional.empty());
-        when(client.generate(AiProvider.gemini, "PRIVATE_KEY", "PRIVATE_PROMPT", 0))
+        var prompt = AiPrompt.grading("PRIVATE_PROMPT", 0);
+        when(client.generate(AiProvider.gemini, "PRIVATE_KEY", prompt))
             .thenThrow(new AiProviderFailure(true, "PRIVATE_PROVIDER_ERROR", 429));
-        when(client.generate(AiProvider.gemini, "system-key", "PRIVATE_PROMPT", 0)).thenReturn("PRIVATE_RESPONSE");
+        when(client.generate(AiProvider.gemini, "system-key", prompt)).thenReturn("PRIVATE_RESPONSE");
         try (var logs = new Capture(AiGradingRouter.class)) {
             var router = new AiGradingRouter(connections, client, "system-key", "");
-            assertEquals("PRIVATE_RESPONSE", router.generate("PRIVATE_PROMPT", author, 0));
+            assertEquals("PRIVATE_RESPONSE", router.generate(prompt, author));
             String output = logs.output();
             assertTrue(output.contains("source=personal provider=gemini httpStatus=429 fallback=true"));
             assertTrue(output.contains("source=system provider=gemini"));
@@ -37,9 +58,9 @@ class AiGradingLoggingTest {
         }
     }
     @Test void invalidOutputExplainsRejectedFieldsWithoutLoggingStudentContent() throws Exception {
-        var router = mock(AiGradingRouter.class);
-        when(router.generate(anyString(), any(), eq(0))).thenReturn("{\"score\":0.8,\"feedback\":\"PRIVATE_FEEDBACK\"}");
-        var grader = new AssignmentAiGradingService(new ObjectMapper(), mock(FileHandler.class), router, "https://api.github.com", "", "");
+        var provider = new AiTestProvider();
+        provider.reply("{\"score\":0.8,\"feedback\":\"PRIVATE_FEEDBACK\"}");
+        var grader = new AssignmentAiGradingService(new ObjectMapper(), mock(FileHandler.class), provider.router, "https://api.github.com", "", "");
         var submission = submission(152L, assignment(1L, "test")); submission.setSubmitter(student(1L, "alice"));
         submission.setContent(Map.of("type", "text", "text", "PRIVATE_SUBMISSION"));
         MDC.put("aiSubmissionId", "previous-context");
@@ -52,9 +73,9 @@ class AiGradingLoggingTest {
         } finally { MDC.remove("aiSubmissionId"); }
     }
     @Test void unexpectedExceptionLogsOnlyTypeAndRestoresThreadContext() {
-        var router = mock(AiGradingRouter.class);
-        when(router.generate(anyString(), any(), eq(0))).thenThrow(new IllegalStateException("PRIVATE_ERROR_MESSAGE"));
-        var grader = new AssignmentAiGradingService(new ObjectMapper(), mock(FileHandler.class), router, "https://api.github.com", "", "");
+        var provider = new AiTestProvider();
+        provider.fail(new IllegalStateException("PRIVATE_ERROR_MESSAGE"));
+        var grader = new AssignmentAiGradingService(new ObjectMapper(), mock(FileHandler.class), provider.router, "https://api.github.com", "", "");
         var submission = submission(152L, assignment(1L, "test")); submission.setSubmitter(student(1L, "alice"));
         submission.setContent(Map.of("type", "text", "text", "PRIVATE_SUBMISSION"));
         try (var logs = new Capture(AssignmentAiGradingService.class)) {

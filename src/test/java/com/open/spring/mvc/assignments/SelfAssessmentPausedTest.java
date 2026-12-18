@@ -88,7 +88,7 @@ class SelfAssessmentPausedTest {
 
         when(submissionRepo.save(any(AssignmentSubmission.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
-        when(aiGradingService.grade(any(AssignmentSubmission.class)))
+        when(aiGradingService.grade(any(AssignmentSubmission.class), Mockito.same(student)))
                 .thenReturn(AssignmentAiGradingService.GradeResult.notGradeable("not gradeable in tests"));
         when(fileHandler.uploadFile(anyString(), anyString(), anyString())).thenReturn("stored.ipynb");
     }

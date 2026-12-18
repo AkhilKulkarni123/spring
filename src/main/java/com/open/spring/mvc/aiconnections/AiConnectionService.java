@@ -6,7 +6,9 @@ import java.util.Optional;
 import org.slf4j.LoggerFactory;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import com.open.spring.mvc.person.Person;
 import com.open.spring.mvc.person.PersonJpaRepository;
 
 @Service
@@ -50,7 +52,12 @@ public class AiConnectionService {
     public void disconnect(Authentication authentication, AiProvider provider) {
         repository.delete(personId(authentication), provider);
     }
-    /** Called only with the authorized submission's persisted owner, never a profile request UID. */
+    /** For interactive callers that do not already have the authenticated Person. */
+    Person currentRequester() {
+        return person(SecurityContextHolder.getContext().getAuthentication());
+    }
+
+    /** Only the authenticated requester, never a submission owner or a UID supplied by the page. */
     public Optional<String> credential(long personId, AiProvider provider) {
         if (!cipher.isAvailable() || !repository.isAvailable()) return Optional.empty();
         try {
@@ -61,10 +68,13 @@ public class AiConnectionService {
         }
     }
     private long personId(Authentication authentication) {
+        return person(authentication).getId();
+    }
+    private Person person(Authentication authentication) {
         if (authentication == null || !authentication.isAuthenticated() || authentication instanceof AnonymousAuthenticationToken)
             throw new AiConnectionException(401, "UNAUTHENTICATED", "Sign in to Spring to manage AI connections.");
         var person = people.findByUid(authentication.getName());
         if (person == null) throw new AiConnectionException(401, "UNAUTHENTICATED", "Spring account could not be found.");
-        return person.getId();
+        return person;
     }
 }

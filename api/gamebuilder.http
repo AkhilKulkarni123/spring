@@ -23,7 +23,7 @@ Accept: application/json
 
 ### 2. Ask the Build Helper about a run error
 
-# 200 {"answer": ...}; 400 empty or too long question; 429 within 3 seconds; 503 when Gemini fails
+# 200 {"answer": ...}; 400 empty or too long question; 429 within 3 seconds; 503 when no provider can answer
 POST {{baseUrl}}/api/gamebuilder/chat
 Content-Type: application/json
 

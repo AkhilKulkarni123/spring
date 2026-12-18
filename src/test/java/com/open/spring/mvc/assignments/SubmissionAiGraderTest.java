@@ -39,7 +39,7 @@ class SubmissionAiGraderTest {
     @Test
     void theResultIsRecordedForTheRevisionThatWasGradedEvenIfTheStudentRevisesMeanwhile() throws Exception {
         var graded = AssignmentAiGradingService.GradeResult.graded(0.7, 3, "Good.", false);
-        when(aiGradingService.grade(submission)).thenAnswer(call -> {
+        when(aiGradingService.grade(submission, null)).thenAnswer(call -> {
             submission.setRevision(4); // e.g. a reload elsewhere sees the student's new revision
             return graded;
         });
@@ -53,7 +53,7 @@ class SubmissionAiGraderTest {
     @Test
     void theSavedStateIsMirroredOntoTheEntity() throws Exception {
         var graded = AssignmentAiGradingService.GradeResult.graded(0.7, 3, "Good.", false);
-        when(aiGradingService.grade(submission)).thenReturn(graded);
+        when(aiGradingService.grade(submission, null)).thenReturn(graded);
         when(gradingService.recordAiGrade(100L, 3, graded))
                 .thenReturn(GradingResult.of(GradingOutcome.MANUAL_OVERRIDE_KEPT, state(0.9, 0.7, 0.9)));
 
@@ -65,19 +65,19 @@ class SubmissionAiGraderTest {
 
     @Test
     void anExceptionFromTheAiIsAFailureNotAnError() throws Exception {
-        when(aiGradingService.grade(submission)).thenThrow(new IllegalStateException("timed out"));
+        when(aiGradingService.grade(submission, null)).thenThrow(new IllegalStateException("private failure detail"));
         when(gradingService.currentState(100L)).thenReturn(Optional.of(state(null, null, null)));
 
         GradingResult result = grader.grade(submission);
 
         assertEquals(GradingOutcome.AI_FAILED, result.outcome());
-        assertEquals("timed out", result.detail());
+        assertEquals("The AI grade could not be completed.", result.detail());
         verify(gradingService, never()).recordAiGrade(any(), anyInt(), any());
     }
 
     @Test
     void notGradeableKeepsTheGradersReason() throws Exception {
-        when(aiGradingService.grade(submission))
+        when(aiGradingService.grade(submission, null))
                 .thenReturn(AssignmentAiGradingService.GradeResult.notGradeable("No readable content"));
 
         GradingResult result = grader.grade(submission);
@@ -88,20 +88,22 @@ class SubmissionAiGraderTest {
 
     @Test
     void aFailedAutoGradeQueuesTheRevisionForARetry() throws Exception {
-        when(aiGradingService.grade(submission)).thenReturn(AssignmentAiGradingService.GradeResult.failed("HTTP 503"));
+        var student = AssignmentCreatorFixtures.student(1L, "alice");
+        when(aiGradingService.grade(submission, student)).thenReturn(AssignmentAiGradingService.GradeResult.failed("HTTP 503"));
         when(gradingService.flagForAiRegrade(100L, 3)).thenReturn(true);
 
-        assertEquals(GradingOutcome.AI_FAILED, grader.autoGrade(submission).outcome());
+        assertEquals(GradingOutcome.AI_FAILED, grader.autoGrade(submission, student).outcome());
         verify(gradingService).flagForAiRegrade(100L, 3);
         verify(gradingService).refresh(submission);
     }
 
     @Test
     void anAutoGradeThatCannotGradeIsNotRetried() throws Exception {
-        when(aiGradingService.grade(submission))
+        var student = AssignmentCreatorFixtures.student(1L, "alice");
+        when(aiGradingService.grade(submission, student))
                 .thenReturn(AssignmentAiGradingService.GradeResult.notGradeable("No readable content"));
 
-        grader.autoGrade(submission);
+        grader.autoGrade(submission, student);
 
         verify(gradingService, never()).flagForAiRegrade(any(), eq(3));
     }
@@ -114,7 +116,7 @@ class SubmissionAiGraderTest {
         GradingResult result = grader.grade(submission);
 
         assertEquals(GradingOutcome.ASSIGNMENT_CLOSED, result.outcome());
-        verify(aiGradingService, never()).grade(any());
+        verify(aiGradingService, never()).grade(any(), any());
         verify(gradingService, never()).recordAiGrade(any(), anyInt(), any());
     }
 
@@ -126,11 +128,12 @@ class SubmissionAiGraderTest {
         when(reviewService.aiEvaluationTarget(eq(55L), any()))
                 .thenReturn(new GradeReviewService.AiEvaluationTarget(review, submission, null));
         var graded = AssignmentAiGradingService.GradeResult.graded(0.75, 3, "Re-evaluated.", false);
-        when(aiGradingService.grade(submission)).thenReturn(graded);
+        var teacher = AssignmentCreatorFixtures.teacher(2L, "teacher");
+        when(aiGradingService.grade(submission, teacher)).thenReturn(graded);
         when(reviewService.recordAiEvaluation(eq(55L), any(), eq(graded)))
                 .thenReturn(GradeReviewService.ReviewResult.of(GradingOutcome.EVIDENCE_RECORDED, review, null));
 
-        assertEquals(GradingOutcome.EVIDENCE_RECORDED, grader.evaluateForReview(55L, null).outcome());
+        assertEquals(GradingOutcome.EVIDENCE_RECORDED, grader.evaluateForReview(55L, teacher).outcome());
         verify(gradingService, never()).recordAiGrade(any(), anyInt(), any());
     }
 
@@ -140,6 +143,6 @@ class SubmissionAiGraderTest {
                 .thenReturn(GradeReviewService.AiEvaluationTarget.refused(GradingOutcome.NOT_PERMITTED));
 
         assertEquals(GradingOutcome.NOT_PERMITTED, grader.evaluateForReview(55L, null).outcome());
-        verify(aiGradingService, never()).grade(any());
+        verify(aiGradingService, never()).grade(any(), any());
     }
 }

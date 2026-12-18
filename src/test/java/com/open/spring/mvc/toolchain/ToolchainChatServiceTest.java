@@ -17,6 +17,9 @@ import java.util.List;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiProviderClient;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -47,7 +50,9 @@ class ToolchainChatServiceTest {
                 exchange.close();
                 return;
             }
-            byte[] response = ANSWER.getBytes(StandardCharsets.UTF_8);
+            String answer = lastRequest.has("messages")
+                    ? "{\"choices\":[{\"message\":{\"content\":\"Groq reply\"}}]}" : ANSWER;
+            byte[] response = answer.getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, response.length);
             exchange.getResponseBody().write(response);
@@ -142,13 +147,23 @@ class ToolchainChatServiceTest {
     }
 
     @Test
-    void busyGeminiIsRetriedBeforeAnswering() {
+    void busyGeminiFallsThroughToGroqWithTheSameInstructionsAndConversation() {
         failuresBeforeSuccess.add(503);
+        var history = List.of(new ToolchainChatApiRestController.TurnRecord("student", "What is git?"),
+                new ToolchainChatApiRestController.TurnRecord("helper", "It tracks changes."));
 
-        String answer = chatService("test-key").ask("toby", body("help", List.of()));
+        String answer = chatService("test-key", "backup-key").ask("toby", body("help", history));
 
-        assertEquals("Run git --version to check Git.", answer);
+        assertEquals("Groq reply", answer);
         assertEquals(2, requestCount);
+        JsonNode messages = lastRequest.path("messages");
+        assertEquals(4, messages.size());
+        assertEquals("system", messages.get(0).path("role").asText());
+        assertTrue(messages.get(0).path("content").asText().contains("Current station: Git Village Hall"));
+        assertEquals("What is git?", messages.get(1).path("content").asText());
+        assertEquals("assistant", messages.get(2).path("role").asText());
+        assertEquals("help", messages.get(3).path("content").asText());
+        assertFalse(lastRequest.has("response_format"));
     }
 
     @Test
@@ -165,13 +180,18 @@ class ToolchainChatServiceTest {
     }
 
     private ToolchainChatService chatService(String apiKey) {
+        return chatService(apiKey, "");
+    }
+
+    private ToolchainChatService chatService(String apiKey, String groqKey) {
         String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/generate";
         Clock clock = new Clock() {
             @Override public ZoneOffset getZone() { return ZoneOffset.UTC; }
             @Override public Clock withZone(java.time.ZoneId zone) { return this; }
             @Override public Instant instant() { return now; }
         };
-        return new ToolchainChatService(new ToolchainGeminiClient(objectMapper, apiKey, url), clock);
+        var client = new AiProviderClient(objectMapper, url, "test-model", url);
+        return new ToolchainChatService(new AiGradingRouter(AiTestProvider.signedIn(7), client, apiKey, groqKey), clock);
     }
 
     private static ToolchainChatApiRestController.ChatRequestRecord body(String question, List<ToolchainChatApiRestController.TurnRecord> history) {

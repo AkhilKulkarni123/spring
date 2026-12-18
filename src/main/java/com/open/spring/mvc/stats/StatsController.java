@@ -1,17 +1,12 @@
 package com.open.spring.mvc.stats;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
+import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiPrompt;
+import com.open.spring.mvc.aiconnections.AiProviderFailure;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.client.RestTemplate;
 
 import java.util.List;
 import java.util.Optional;
@@ -20,16 +15,15 @@ import java.util.regex.Pattern;
 
 @RestController
 @RequestMapping("/api/stats")
+@RequiredArgsConstructor
 public class StatsController {
 
-    @Autowired
-    private StatsRepository statsRepository;
+    private final StatsRepository statsRepository;
+    private final AiGradingRouter router;
 
-    private static final String GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=AIzaSyAwUorzifmPEIX6M74Kd_as-C-7Ih6UyLs";
     private static final double MIN_GRADE = 0.55;
     private static final double MAX_GRADE = 0.9;
-    private final RestTemplate restTemplate = new RestTemplate();
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private static final Pattern SCORE = Pattern.compile("(\\d+\\.?\\d*)");
 
     /**
      * GET /api/stats
@@ -144,8 +138,8 @@ public class StatsController {
 
         Double gradeScore;
         try {
-            gradeScore = requestGradeFromGemini(gradeRequest.getQuestion(), gradeRequest.getResponse());
-        } catch (Exception ex) {
+            gradeScore = requestGrade(gradeRequest.getQuestion(), gradeRequest.getResponse());
+        } catch (AiProviderFailure e) {
             return new ResponseEntity<>(HttpStatus.INTERNAL_SERVER_ERROR);
         }
 
@@ -231,44 +225,17 @@ public class StatsController {
                 HttpStatus.OK);
     }
 
-    private Double requestGradeFromGemini(String question, String response) throws Exception {
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.APPLICATION_JSON);
-
+    private double requestGrade(String question, String response) {
         String prompt = "Grade the student's response to the question on a numeric scale between 0.55 and 0.9 inclusive. If there are multiple questions given, they will given be numbered in an ordered list. The responses will also be given in an ordered list. You will need to grade each response individually then give provide the average grade in the numeric grading scale from 0.55 to 0.9, inclusive." +
                 "No explanation. Return ONLY the numeric grade. \nQuestion: " + question + "\nResponse: " + response;
 
-        ObjectNode requestBody = objectMapper.createObjectNode();
-        ArrayNode contents = requestBody.putArray("contents");
-        ObjectNode content = contents.addObject();
-        ArrayNode parts = content.putArray("parts");
-        parts.addObject().put("text", prompt);
-
-        String payload = objectMapper.writeValueAsString(requestBody);
-
-        HttpEntity<String> requestEntity = new HttpEntity<>(payload, headers);
-        ResponseEntity<String> geminiResponse = restTemplate.postForEntity(GEMINI_API_URL, requestEntity, String.class);
-
-        if (!geminiResponse.getStatusCode().is2xxSuccessful() || geminiResponse.getBody() == null) {
-            throw new IllegalStateException("Gemini API call failed");
-        }
-
-        JsonNode root = objectMapper.readTree(geminiResponse.getBody());
-        JsonNode textNode = root.path("candidates").path(0).path("content").path("parts").path(0).path("text");
-        if (textNode.isMissingNode() || textNode.asText().isEmpty()) {
-            throw new IllegalStateException("Gemini API returned no grade text");
-        }
-
-        double parsedScore = parseScore(textNode.asText());
-        parsedScore = Math.max(MIN_GRADE, Math.min(MAX_GRADE, parsedScore));
-        return parsedScore;
-    }
-
-    private double parseScore(String text) {
-        Matcher matcher = Pattern.compile("(\\d+\\.?\\d*)").matcher(text);
-        if (matcher.find()) {
-            return Double.parseDouble(matcher.group(1));
-        }
-        throw new IllegalStateException("Unable to parse numeric grade from response: " + text);
+        return router.generateForCurrentUser(AiPrompt.text(prompt), answer -> {
+            Matcher matcher = SCORE.matcher(answer);
+            if (!matcher.find()) {
+                throw new AiProviderFailure.InvalidAnswer("The AI did not return a numeric grade.");
+            }
+            double score = Double.parseDouble(matcher.group(1));
+            return Math.max(MIN_GRADE, Math.min(MAX_GRADE, score));
+        });
     }
 }

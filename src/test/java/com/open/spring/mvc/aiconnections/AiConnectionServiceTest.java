@@ -3,6 +3,7 @@ package com.open.spring.mvc.aiconnections;
 import java.util.Base64;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.open.spring.mvc.backups.BackupsController;
+import com.open.spring.mvc.geminiChatbotTest.GeminiChatTestController;
 import com.open.spring.mvc.person.Person;
 import com.open.spring.mvc.person.PersonJpaRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.util.ReflectionTestUtils;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -34,6 +36,24 @@ class AiConnectionServiceTest {
         service = new AiConnectionService(repository, new AiKeyCipher(Base64.getEncoder().encodeToString(new byte[32])), client, people);
     }
     @AfterEach void close() { source.destroy(); }
+    @Test void aLiveChatUsesTheSignedInAccountsKeyNotTheBodyUserId() {
+        service.connect(alice, AiProvider.groq, "alice-groq");
+        service.connect(bob, AiProvider.gemini, "bob-gemini");
+        var house = mock(AiHouseModelClient.class);
+        var router = new AiGradingRouter(service, client, house, "school-gemini", "school-groq");
+        var chat = new GeminiChatTestController(router);
+        var question = new GeminiChatTestController.ChatRequest("bob", "help");
+        when(client.generate(eq(AiProvider.groq), eq("alice-groq"), any())).thenReturn("answer");
+        SecurityContextHolder.getContext().setAuthentication(alice);
+        try {
+            assertEquals(java.util.Map.of("response", "answer"), chat.chat(question).getBody());
+            verify(client, never()).generate(eq(AiProvider.gemini), any(), any());
+            verifyNoInteractions(house);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        assertEquals(401, assertThrows(AiConnectionException.class, () -> chat.chat(question)).getStatus());
+    }
     @Test void identitiesAndProvidersAreIsolatedAndResponsesContainNoSecret() throws Exception {
         service.connect(alice, AiProvider.gemini, "alice-gemini");
         service.connect(alice, AiProvider.groq, "alice-groq");

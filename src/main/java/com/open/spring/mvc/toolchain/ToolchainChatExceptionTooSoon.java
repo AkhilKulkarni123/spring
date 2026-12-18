@@ -2,7 +2,7 @@ package com.open.spring.mvc.toolchain;
 
 /**
  * A student asked the chat helper again before the short cooldown ended.
- * Keeps a stuck Enter key or a script from spending the shared Gemini quota.
+ * Keeps a stuck Enter key or a script from spending AI quota.
  */
 public class ToolchainChatExceptionTooSoon extends RuntimeException {
     private final long retryAfterSeconds;

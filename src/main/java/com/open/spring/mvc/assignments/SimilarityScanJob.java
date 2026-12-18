@@ -97,7 +97,7 @@ class SimilarityScanJob {
                 compared.stream().map(Compared::shingles).toList(), threshold, maxAiPairs);
         scan.setPairsSentToAi(candidates.size());
         scans.save(scan);
-        // The teacher's own keys come after the house model; a deleted account leaves the school's.
+        // An explicit scan keeps its initiator across the worker handoff; a deleted account leaves only school providers.
         Person teacher = scan.getStartedById() == null ? null : people.findById(scan.getStartedById()).orElse(null);
         String failure = askAi(scan, compared, candidates, teacher);
         finish(scan, failure == null ? SimilarityScanEntity.Status.DONE : SimilarityScanEntity.Status.FAILED, failure);

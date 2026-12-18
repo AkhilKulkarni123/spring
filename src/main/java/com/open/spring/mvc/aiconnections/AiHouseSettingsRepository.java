@@ -46,7 +46,7 @@ public class AiHouseSettingsRepository implements ApplicationRunner {
      * container itself, not the GPU box.
      */
     public enum Preset {
-        NONE("None (use personal/system API fallback)", "", "", ""),
+        NONE("None (skip the house model)", "", "", ""),
         OLLAMA("Ollama", "http://localhost:11434/v1", "", ""),
         VLLM("vLLM", "http://localhost:8000/v1", "", ""),
         LLAMA_CPP("llama.cpp server", "http://localhost:8080/v1", "", ""),

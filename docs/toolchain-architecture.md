@@ -6,7 +6,7 @@ Toolchain is the Java feature area for the CS Pathway learning experience. It su
 
 - Setup: collect and review evidence that a student's local development tools are ready.
 - Scoring: record and display progress through the five learning levels.
-- Station Helper: let a student ask an AI helper (Gemini) about the station they are on. Answers are not saved and do not reach a teacher. It replaced the red flag teacher help-request queue.
+- Station Helper: let a student ask an AI helper about the station they are on. Answers are not saved and do not reach a teacher. It replaced the red flag teacher help-request queue.
 
 | Area | Location or prefix | Notes |
 | --- | --- | --- |
@@ -171,7 +171,7 @@ The package follows the Spring MVC and persistence pattern used by the rest of t
 - JPA entities are Java objects mapped to database rows. `ToolchainReportEntity` and `ToolchainSessionEntity` are feature-owned entities. Scores reuse the shared `Stats` entity.
 - Student identity comes from the active `Person` account model. "Student" in this guide and diagram describes the user's role, not a separate student table. `ToolchainScoresService.StudentRecord` is a dashboard DTO; the score service uses `PersonJpaRepository` to look up display names.
 - `JpaRepository` interfaces provide persistence operations and derived queries. They are the Java persistence interface, not a separate SQL database or a hand-written SQL layer.
-- Services contain business rules and coordinate repositories or external systems. `ToolchainReviewService` calls Gemini; the other services manage pairing reports, scores, agent sessions, and station rules; `ToolchainChatService` also calls Gemini for the Station Helper.
+- Services contain business rules and coordinate repositories or external systems. `ToolchainReviewService` and `ToolchainChatService` use the [shared AI provider order](grading-architecture.md#provider-fallback); the other services manage pairing reports, scores, agent sessions, and station rules.
 - `ToolchainMvcController` serves the Thymeleaf teacher/admin page at `/mvc/cs-pathway/read`. It supplies dashboard data to `templates/cs-pathway/read.html`; this is a server-rendered UI route, not a REST endpoint.
 - `ToolchainSessionApiRestController`, `ToolchainSessionService`, `StationView`, `ToolchainStationRules`, and `ToolchainSessionEntity` implement the agent session lifecycle and station evidence evaluation.
 
@@ -187,7 +187,7 @@ The package follows the Spring MVC and persistence pattern used by the rest of t
 | POST | `/api/cs-pathway/setup-report/review/{uid}` | Request an advisory AI review | Teacher or administrator |
 | GET | `/api/cs-pathway/scores` | Read the signed-in student's level scores | Signed-in account |
 | PUT | `/api/cs-pathway/scores/{levelKey}` | Record progress for one level | Signed-in account |
-| POST | `/api/cs-pathway/chat` | Ask the Station Helper (Gemini) a question | Signed-in account |
+| POST | `/api/cs-pathway/chat` | Ask the Station Helper a question | Signed-in account |
 | POST | `/api/toolchain/sessions` | Start an agent session and issue a pairing code | Signed-in account |
 | POST | `/api/toolchain/pair` | Exchange a one-time code for a scoped agent token | Pairing code |
 | GET | `/api/toolchain/terminal` | Text and settings of the agent's terminal, from `data/toolchain-terminal.json` | Public |
@@ -216,7 +216,7 @@ The files reference variables such as `baseUrl`, `adminUid`, and `adminPassword`
 1. A signed-in student calls `POST /api/cs-pathway/setup-report/pairing-code`. The response is a `ToolchainReportService.PairingRecord` with `code` and `expiresAt` (Unix epoch milliseconds). Codes are eight characters, expire after 30 minutes, and an active code for the student is reused with its expiration extended.
 2. The student's local verifier sends its plain-text output to `POST /api/cs-pathway/setup-report/{pairingCode}`. This upload route is permitted without a login because the terminal does not have the browser's JWT cookie; the short-lived pairing code identifies the student. The service checks the report length and required summary lines before saving it.
 3. The student reads their latest report from `GET /api/cs-pathway/setup-report`. When no report exists, the response contains null report fields.
-4. A teacher or administrator can request an advisory review with `POST /api/cs-pathway/setup-report/review/{uid}`. `ToolchainReviewService` sends the report to Gemini when `gemini.api.key` is configured. The model's response is checked and combined with verifier warnings and failures. This is an assessment of submitted text, not independent proof that software is installed.
+4. A teacher or administrator can request an advisory review with `POST /api/cs-pathway/setup-report/review/{uid}`. `ToolchainReviewService` uses the requester's keys, not the report owner's. It checks each provider's answer before accepting it, then combines the result with verifier warnings and failures. This is an assessment of submitted text, not independent proof that software is installed.
 
 The persisted record is keyed by student UID in `cs_pathway_setup_report`. It stores the current pairing code and expiry, the latest verifier status and counts, the raw report, and its submission time. Timestamps are epoch milliseconds.
 
@@ -231,8 +231,9 @@ The persisted record is keyed by student UID in `cs_pathway_setup_report`. It st
 ### Station Helper flow
 
 - The game's chat button sends `POST /api/cs-pathway/chat` with `levelKey`, `question`, `progress` (current station and its steps for the student's OS, verified stations, OS, a failed check) and the last few `history` turns. The page builds `progress` in the pages repo's `model/chatContext.js`.
-- `ToolchainChatService` validates the level and question (at most 500 characters, one question per student every 3 seconds), clips every `progress` field to one short line, and puts the progress in Gemini's system instruction so the answer fits the student's station. `ToolchainGeminiClient` sends the request with `gemini.api.key` and `gemini.api.url` and retries HTTP 429/503.
-- The rules tell Gemini to put each command in its own fenced code block and other exact text in single backticks; the game shows those as code with a Copy button.
+- `ToolchainChatService` validates the level and question (at most 500 characters, one question per student every 3 seconds), clips every `progress` field to one short line, and puts the progress in the system instruction so the answer fits the student's station.
+- Both Station Helper and GameBuilder's Build Helper use `ToolchainChatService.answer` and `AiPrompt.chat`. They try the signed-in user's Gemini and Groq, OCS Intelligence, then system Gemini and Groq. Missing providers are skipped. The same history and question go to each attempt.
+- The rules tell the model to put each command in its own fenced code block and other exact text in single backticks; the game shows those as code with a Copy button.
 - Nothing is stored: the conversation lives in the page. Errors are written for students and never name server settings.
 
 ## Persistence and security
@@ -253,7 +254,7 @@ The Java types are consolidated under `mvc.toolchain` so students can discuss sc
 | --- | --- |
 | Reports | `ToolchainReport*` handles report pairing, uploads, and persistence. |
 | Review | `ToolchainReviewService` produces the advisory AI assessment as its nested `EvidenceRecord`. |
-| Station Helper | `ToolchainChat*` answers students' questions; request records are nested in `ToolchainChatApiRestController`, and `ToolchainChatExceptionTooSoon` represents the question cooldown. `ToolchainGeminiClient` makes the Gemini call. |
+| Station Helper | `ToolchainChat*` answers students' questions through `AiGradingRouter`; request records are nested in `ToolchainChatApiRestController`, and `ToolchainChatExceptionTooSoon` represents the question cooldown. |
 | Sessions | `ToolchainSession*` manages the paired session, credentials, current station, and results. The local agent is a participant, not the server-side resource. |
 | Station rules | `ToolchainStationRules` evaluates evidence and returns `CheckResult` records; it does not execute commands. |
 | Scores | `ToolchainScores*` handles progress and dashboard summaries; `ToolchainStatsJpaRepository` accesses the shared `Stats` entity. |

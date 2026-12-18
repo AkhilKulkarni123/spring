@@ -37,16 +37,13 @@ public class SubmissionAiGrader {
         this.nightSettings = nightSettings;
     }
 
-    /** Grades the current revision with the cloud models and copies the saved state onto the entity. */
+    /** System work has no personal credential owner. */
     public GradingResult grade(AssignmentSubmission submission) {
-        return grade(submission, false);
+        return grade(submission, null);
     }
 
-    /**
-     * Grades the current revision and copies the saved state onto the entity. {@code overnight}
-     * asks only the self-hosted model (night grading).
-     */
-    public GradingResult grade(AssignmentSubmission submission, boolean overnight) {
+    /** All provider attempts share one revision and produce at most one grade write. */
+    public GradingResult grade(AssignmentSubmission submission, Person requester) {
         int revision = submission.currentRevision();
         SubmissionGradingState before = gradingService.currentState(submission.getId()).orElse(null);
         if (before == null) {
@@ -55,7 +52,7 @@ public class SubmissionAiGrader {
         if (before.closed()) {
             return GradingResult.of(GradingOutcome.ASSIGNMENT_CLOSED, before);
         }
-        AssignmentAiGradingService.GradeResult result = callAi(submission, overnight);
+        AssignmentAiGradingService.GradeResult result = callAi(submission, requester);
         if (!result.isGraded()) {
             return new GradingResult(failureOutcome(result),
                     gradingService.currentState(submission.getId()).orElse(null), result.message());
@@ -72,7 +69,7 @@ public class SubmissionAiGrader {
      * Grades right after a submit or revision; a failure queues the revision for a retry. During
      * the night grading window it queues the revision for the house-first run with API fallback.
      */
-    public GradingResult autoGrade(AssignmentSubmission submission) {
+    public GradingResult autoGrade(AssignmentSubmission submission, Person requester) {
         if (nightSettings != null && nightSettings.isNightWindowOpen()) {
             if (gradingService.flagForAiRegrade(submission.getId(), submission.currentRevision())) {
                 gradingService.refresh(submission);
@@ -81,7 +78,7 @@ public class SubmissionAiGrader {
             return new GradingResult(GradingOutcome.AI_FAILED,
                     gradingService.currentState(submission.getId()).orElse(null), "Queued for night grading.");
         }
-        GradingResult result = grade(submission);
+        GradingResult result = grade(submission, requester);
         if (result.outcome() == GradingOutcome.AI_FAILED
                 && gradingService.flagForAiRegrade(submission.getId(), submission.currentRevision())) {
             gradingService.refresh(submission);
@@ -95,20 +92,19 @@ public class SubmissionAiGrader {
         if (target.refusal() != null) {
             return GradeReviewService.ReviewResult.of(target.refusal());
         }
-        AssignmentAiGradingService.GradeResult result = callAi(target.submission(), false);
+        AssignmentAiGradingService.GradeResult result = callAi(target.submission(), teacher);
         if (!result.isGraded()) {
             return new GradeReviewService.ReviewResult(failureOutcome(result), target.review(), null, result.message());
         }
         return reviewService.recordAiEvaluation(reviewId, teacher, result);
     }
 
-    private AssignmentAiGradingService.GradeResult callAi(AssignmentSubmission submission, boolean overnight) {
+    private AssignmentAiGradingService.GradeResult callAi(AssignmentSubmission submission, Person requester) {
         try {
-            return overnight ? aiGradingService.grade(submission, true) : aiGradingService.grade(submission);
+            return aiGradingService.grade(submission, requester);
         } catch (Exception e) {
             logger.warn("AI grading failed submission={} failureType={}", submission.getId(), e.getClass().getSimpleName());
-            return AssignmentAiGradingService.GradeResult.failed(
-                    e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            return AssignmentAiGradingService.GradeResult.failed("The AI grade could not be completed.");
         }
     }
 

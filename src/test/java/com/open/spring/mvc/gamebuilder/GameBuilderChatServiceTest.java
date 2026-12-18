@@ -15,9 +15,12 @@ import java.util.List;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiProviderClient;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.open.spring.mvc.toolchain.ToolchainChatApiRestController;
 import com.open.spring.mvc.toolchain.ToolchainChatExceptionTooSoon;
-import com.open.spring.mvc.toolchain.ToolchainGeminiClient;
+import com.open.spring.mvc.toolchain.ToolchainChatService;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -159,7 +162,9 @@ class GameBuilderChatServiceTest {
             @Override public Clock withZone(java.time.ZoneId zone) { return this; }
             @Override public Instant instant() { return now; }
         };
-        return new GameBuilderChatService(new ToolchainGeminiClient(objectMapper, "test-key", url), clock);
+        var client = new AiProviderClient(objectMapper, url, "", url);
+        var router = new AiGradingRouter(AiTestProvider.signedIn(7), client, "test-key", "");
+        return new GameBuilderChatService(new ToolchainChatService(router), clock);
     }
 
     private static GameBuilderChatApiRestController.WorkbenchRecord workbench(String code) {

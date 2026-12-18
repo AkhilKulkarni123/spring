@@ -2,7 +2,7 @@ package com.open.spring.mvc.aiconnections;
 
 /** Budget the required grading JSON, not the size or type of the submitted work. */
 public record GroqOutputBudget(int maxCompletionTokens, boolean compact) {
-    private static final int CEILING = 800;
+    static final int CEILING = 800;
 
     public static GroqOutputBudget forHackCount(int hackCount) {
         if (hackCount < 0) throw new IllegalArgumentException("Hack count cannot be negative");

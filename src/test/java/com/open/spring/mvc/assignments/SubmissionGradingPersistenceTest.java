@@ -6,14 +6,19 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -27,13 +32,28 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.core.userdetails.User;
+import org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.open.spring.mvc.S3uploads.FileHandler;
+import com.open.spring.mvc.aiconnections.AiConnectionService;
+import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiHouseModelClient;
+import com.open.spring.mvc.aiconnections.AiProvider;
+import com.open.spring.mvc.aiconnections.AiProviderClient;
+import com.open.spring.mvc.aiconnections.AiProviderFailure;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.open.spring.mvc.lessonfeedback.LessonFeedbackRules;
 import com.open.spring.mvc.lessonfeedback.LessonFeedbackService;
 import com.open.spring.mvc.person.Person;
@@ -42,6 +62,7 @@ import com.open.spring.mvc.person.PersonRole;
 import com.open.spring.mvc.person.PersonRoleJpaRepository;
 import com.open.spring.mvc.synergy.SynergyGrade;
 import com.open.spring.mvc.synergy.SynergyGradeJpaRepository;
+import com.sun.net.httpserver.HttpServer;
 
 /**
  * Grading writes, closure and reviews against a real SQLite database, including concurrent threads.
@@ -173,7 +194,7 @@ class SubmissionGradingPersistenceTest {
     /** Makes the AI block mid-call until {@code release} opens. */
     private void aiBlocksUntil(CountDownLatch started, CountDownLatch release, AssignmentAiGradingService.GradeResult result)
             throws Exception {
-        when(aiGradingService.grade(any())).thenAnswer(call -> {
+        when(aiGradingService.grade(any(), isNull())).thenAnswer(call -> {
             started.countDown();
             assertTrue(release.await(10, TimeUnit.SECONDS), "test never released the AI");
             return result;
@@ -181,28 +202,100 @@ class SubmissionGradingPersistenceTest {
     }
 
     @Test
-    void overnightGpuFailureUsesPersonalKeysAndPersistsValidatedWeightedBand() throws Exception {
+    void teacherRegradeTriesTeachersKeysThenHouseThenSchoolAndKeepsTheOverride() throws Exception {
+        gradingService.revise(submission, Map.of("type", "text", "text", "Completed student work"), hop);
+        assertEquals(GradingOutcome.MANUAL_GRADE_APPLIED,
+                gradingService.applyManualGrade(submission.getId(), niko, 2, 0.8, "Teacher feedback").outcome());
+
+        var mapper = new ObjectMapper();
+        var attempts = new CopyOnWriteArrayList<String>();
+        HttpServer providers = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        providers.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                String path = exchange.getRequestURI().getPath();
+                String key = exchange.getRequestHeaders().getFirst("x-goog-api-key");
+                if (key == null) key = exchange.getRequestHeaders().getFirst("Authorization");
+                attempts.add(key == null ? path : key);
+                int status = switch (path) {
+                    case "/gemini" -> 402;
+                    case "/groq/chat/completions" -> "Bearer test-groq".equals(key) ? 200 : 429;
+                    case "/house/chat/completions" -> 200;
+                    default -> 500;
+                };
+                String answer = path.startsWith("/house/") ? "{\"grade\":0.9}" : SixBandGradingFixtures.completeAssignment();
+                byte[] body = mapper.writeValueAsBytes(status == 200
+                        ? Map.of("choices", List.of(Map.of("message", Map.of("content", answer))))
+                        : Map.of("error", Map.of("code", status)));
+                exchange.sendResponseHeaders(status, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        providers.start();
+        try {
+            String base = "http://127.0.0.1:" + providers.getAddress().getPort();
+            var cloud = new AiProviderClient(mapper, base + "/gemini", "test-model", base + "/groq/chat/completions");
+            var keys = mock(AiConnectionService.class);
+            when(keys.credential(niko.getId(), AiProvider.gemini)).thenReturn(java.util.Optional.of("teacher-gemini"));
+            when(keys.credential(niko.getId(), AiProvider.groq)).thenReturn(java.util.Optional.of("teacher-groq"));
+            var router = new AiGradingRouter(keys, cloud, AiTestProvider.house(base + "/house"), "test-gemini", "test-groq");
+            var teacher = User.withUsername(niko.getUid()).password("unused").roles("TEACHER").build();
+            SecurityContextHolder.getContext().setAuthentication(
+                    UsernamePasswordAuthenticationToken.authenticated(teacher, null, teacher.getAuthorities()));
+
+            regradeApi(router).perform(post("/api/submissions/ai-grade/{id}", submission.getId()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.outcome").value("MANUAL_OVERRIDE_KEPT"));
+
+            assertEquals(List.of("teacher-gemini", "Bearer teacher-groq", "/house/chat/completions",
+                    "test-gemini", "Bearer test-groq"), attempts);
+            verify(keys).credential(niko.getId(), AiProvider.gemini);
+            verify(keys).credential(niko.getId(), AiProvider.groq);
+            verifyNoMoreInteractions(keys);
+            assertEquals(0.88, stored().aiGrade());
+            assertEquals(0.8, stored().effectiveGrade());
+            assertEquals(1, history().stream().filter(type -> type == SubmissionGradeEventEntity.Type.AI_GRADED).count());
+        } finally {
+            SecurityContextHolder.clearContext();
+            providers.stop(0);
+        }
+    }
+
+    private MockMvc regradeApi(AiGradingRouter router) {
+        var ai = new AssignmentAiGradingService(new ObjectMapper(), mock(FileHandler.class), router, "", "", "");
+        var controller = new AssignmentSubmissionAPIController();
+        ReflectionTestUtils.setField(controller, "personRepo", personRepo);
+        ReflectionTestUtils.setField(controller, "submissionRepo", submissionRepo);
+        ReflectionTestUtils.setField(controller, "assignmentRepo", assignmentRepo);
+        ReflectionTestUtils.setField(controller, "gradingService", gradingService);
+        ReflectionTestUtils.setField(controller, "aiGrader", new SubmissionAiGrader(ai, gradingService, reviewService));
+        return MockMvcBuilders.standaloneSetup(controller)
+                .setCustomArgumentResolvers(new AuthenticationPrincipalArgumentResolver()).build();
+    }
+
+    @Test
+    void overnightGpuFailureUsesOnlySchoolKeysAndPersistsValidatedWeightedBand() throws Exception {
         gradingService.revise(submission, Map.of("type", "text", "text", "Completed student work"), hop);
         assignment.setHackWeights("[{\"hack\":\"Hack #1\",\"weight\":60},{\"hack\":\"Hack #2\",\"weight\":40}]");
         jdbcTemplate.update("UPDATE assignment SET hack_weights = ? WHERE id = ?",
             assignment.getHackWeights(), assignment.getId());
         var work = fresh();
-        var house = mock(com.open.spring.mvc.aiconnections.AiHouseModelClient.class);
-        var keys = mock(com.open.spring.mvc.aiconnections.AiConnectionService.class);
-        var client = mock(com.open.spring.mvc.aiconnections.AiProviderClient.class);
-        var gemini = com.open.spring.mvc.aiconnections.AiProvider.gemini;
-        var groq = com.open.spring.mvc.aiconnections.AiProvider.groq;
-        when(house.generate(anyString())).thenThrow(new com.open.spring.mvc.aiconnections.AiProviderFailure(true, "GPU unavailable"));
+        var house = mock(AiHouseModelClient.class);
+        var keys = mock(AiConnectionService.class);
+        var client = mock(AiProviderClient.class);
+        when(house.isAvailable()).thenReturn(true);
+        when(house.generate(any(), eq(false), any())).thenThrow(new AiProviderFailure(true, "GPU unavailable"));
         when(client.isConfigured(any())).thenReturn(true);
-        when(keys.credential(hop.getId(), gemini)).thenReturn(java.util.Optional.of("fake-gemini"));
-        when(keys.credential(hop.getId(), groq)).thenReturn(java.util.Optional.of("fake-groq"));
-        when(client.generate(eq(gemini), eq("fake-gemini"), anyString(), eq(2)))
-            .thenThrow(new com.open.spring.mvc.aiconnections.AiProviderFailure(true, "quota", 402));
-        when(client.generate(eq(groq), eq("fake-groq"), anyString(), eq(2))).thenReturn(SixBandGradingFixtures.twoHacks());
-        var router = new com.open.spring.mvc.aiconnections.AiGradingRouter(keys, client, house, "", "");
+        when(client.generate(eq(AiProvider.gemini), eq("fake-gemini"), any()))
+            .thenThrow(new AiProviderFailure(true, "quota", 402));
+        when(client.generate(eq(AiProvider.groq), eq("fake-groq"), argThat(p -> p.hackCount() == 2)))
+                .thenReturn(SixBandGradingFixtures.twoHacks());
+        var router = new AiGradingRouter(keys, client, house, "fake-gemini", "fake-groq");
         var realGrader = new AssignmentAiGradingService(new ObjectMapper(),
-            mock(com.open.spring.mvc.S3uploads.FileHandler.class), router, "https://example.test", "", "");
-        var result = realGrader.grade(work, true);
+            mock(FileHandler.class), router, "https://example.test", "", "");
+        var result = realGrader.grade(work);
+        verify(house).generate(any(), eq(false), any());
+        verifyNoInteractions(keys);
         assertEquals("graded", result.status());
         assertEquals(0.85, result.grade());
         assertEquals(GradingOutcome.AI_GRADE_APPLIED,
@@ -311,7 +404,7 @@ class SubmissionGradingPersistenceTest {
 
     @Test
     void manyConcurrentAiResultsAndOneTeacherGradeAlwaysEndWithTheTeachersGrade() throws Exception {
-        when(aiGradingService.grade(any())).thenReturn(aiGrade(0.3, "AI feedback"));
+        when(aiGradingService.grade(any(), isNull())).thenReturn(aiGrade(0.3, "AI feedback"));
         List<CompletableFuture<GradingResult>> aiRequests = new java.util.ArrayList<>();
         for (int i = 0; i < 8; i++) {
             aiRequests.add(CompletableFuture.supplyAsync(() -> aiGrader.grade(fresh())));
@@ -764,7 +857,7 @@ class SubmissionGradingPersistenceTest {
         closureService.close(assignment.getId(), niko);
         Long reviewId = reviewService.open(submission.getId(), niko, GradeReviewEntity.Reason.REGRADE_REQUEST, null)
                 .review().getId();
-        when(aiGradingService.grade(any())).thenReturn(aiGrade(0.8, "Re-evaluated"));
+        when(aiGradingService.grade(any(), same(niko))).thenReturn(aiGrade(0.8, "Re-evaluated"));
 
         GradeReviewService.ReviewResult evaluated = aiGrader.evaluateForReview(reviewId, niko);
 

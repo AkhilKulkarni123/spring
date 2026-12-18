@@ -7,16 +7,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.contains;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 import java.net.URI;
 import java.util.HashMap;
@@ -29,7 +24,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.open.spring.mvc.S3uploads.FileHandler;
-import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.open.spring.mvc.person.Person;
 
 /**
@@ -51,19 +46,19 @@ class AssignmentAiGradingStudentSiteTest {
             <footer>Copyright</footer></body></html>
             """;
 
-    private final AiGradingRouter router = mock(AiGradingRouter.class);
+    private final AiTestProvider provider = new AiTestProvider();
     private final Person author = student(1L, "student");
     private AssignmentAiGradingService grader;
     private Assignment assignment;
 
     @BeforeEach
     void setUp() throws Exception {
-        grader = spy(new AssignmentAiGradingService(new ObjectMapper(), mock(FileHandler.class), router,
+        grader = spy(new AssignmentAiGradingService(new ObjectMapper(), mock(FileHandler.class), provider.router,
                 "https://github-api.test", "", ""));
         assignment = assignment(1L, "hw-1");
         assignment.setHackWeights(AssignmentRubricService.hackWeightsJson(
                 "Hack #1 (Weight: 60%) First task. Hack #2 (Weight: 40%) Second task."));
-        when(router.generate(anyString(), any(), anyInt())).thenReturn(SixBandGradingFixtures.twoHacks());
+        provider.reply(SixBandGradingFixtures.twoHacks());
     }
 
     @ParameterizedTest
@@ -125,7 +120,7 @@ class AssignmentAiGradingStudentSiteTest {
         var result = grader.grade(linkSubmission("https://jdoe.opencodingsociety.com/unit2"));
 
         assertEquals("graded", result.status());
-        verify(router).generate(contains("I wrote a loop that sums an array."), eq(author), eq(2));
+        assertTrue(provider.prompt().text().contains("I wrote a loop that sums an array."));
     }
 
     /** GitHub Pages answers 404 for /page/ when the page is page.html, so the slash is dropped and it is read again. */
@@ -137,7 +132,7 @@ class AssignmentAiGradingStudentSiteTest {
         var result = grader.grade(linkSubmission("https://jdoe.github.io/portfolio/variables-hw/?v=2"));
 
         assertEquals("graded", result.status());
-        verify(router).generate(contains("I wrote a loop that sums an array."), eq(author), eq(2));
+        assertTrue(provider.prompt().text().contains("I wrote a loop that sums an array."));
     }
 
     @Test
@@ -155,7 +150,7 @@ class AssignmentAiGradingStudentSiteTest {
         var result = grader.grade(linkSubmission("https://jdoe.github.io/missing"));
 
         assertEquals("not_gradeable", result.status());
-        verify(router, never()).generate(anyString(), any(), anyInt());
+        verify(provider.client, never()).generate(any(), any(), any());
     }
 
     @Test

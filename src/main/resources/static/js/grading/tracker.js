@@ -468,7 +468,7 @@
 
   async function regenerateRubric() {
     const restore = busy($('regenRubric'), 'Generating…');
-    $('rubricStatus').textContent = 'This takes about 10-20 seconds.';
+    $('rubricStatus').textContent = 'Generating the rubric. Trying another provider may take longer.';
     try {
       const result = await api(`/api/assignments/${current.id}/ai-rubric/regenerate`, { method: 'POST' });
       $('rubricText').value = result.aiRubric;

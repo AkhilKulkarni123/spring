@@ -14,6 +14,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class AiProviderClientTest {
+    private static final AiPrompt GRADE = AiPrompt.grading("prompt", 0);
     private HttpClient http;
     private HttpResponse<String> response;
     private AiProviderClient client;
@@ -27,7 +28,7 @@ class AiProviderClientTest {
     }
     @Test void geminiUsesHeaderNotQueryStringAndOneBoundedRequest() throws Exception {
         when(response.body()).thenReturn("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"result\"}]}}]}");
-        assertEquals("result", client.generate(AiProvider.gemini, "fake-secret", "prompt"));
+        assertEquals("result", client.generate(AiProvider.gemini, "fake-secret", GRADE));
         var captor = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
         verify(http, times(1)).send(captor.capture(), any());
         HttpRequest request = captor.getValue();
@@ -37,10 +38,24 @@ class AiProviderClientTest {
     }
     @Test void groqUsesChatResponseAndBearerAuthentication() throws Exception {
         when(response.body()).thenReturn("{\"choices\":[{\"message\":{\"content\":\"result\"},\"finish_reason\":\"stop\"}]}");
-        assertEquals("result", client.generate(AiProvider.groq, "fake-secret", "prompt"));
+        assertEquals("result", client.generate(AiProvider.groq, "fake-secret", GRADE));
         var captor = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
         verify(http).send(captor.capture(), any());
         assertEquals("Bearer fake-secret", captor.getValue().headers().firstValue("Authorization").orElseThrow());
+    }
+    @Test void legacyTextPromptsKeepProviderDefaultGenerationSettings() throws Exception {
+        when(response.body()).thenReturn(
+                "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gemini result\"}]}}]}",
+                "{\"choices\":[{\"message\":{\"content\":\"groq result\"},\"finish_reason\":\"stop\"}]}");
+        client.generate(AiProvider.gemini, "gemini-key", AiPrompt.text("prompt"));
+        client.generate(AiProvider.groq, "groq-key", AiPrompt.text("prompt"));
+
+        var requests = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
+        verify(http, times(2)).send(requests.capture(), any());
+        var gemini = requestJson(requests.getAllValues().get(0));
+        assertFalse(gemini.has("generationConfig"));
+        var groq = requestJson(requests.getAllValues().get(1));
+        assertFalse(groq.has("temperature"));
     }
     @Test void groqUsesConfiguredEndpointsForValidationAndPersonalAndSystemRequests() throws Exception {
         var configured = new AiProviderClient(new ObjectMapper(), http, "https://example.test/generate", "test-model",
@@ -50,8 +65,8 @@ class AiProviderClientTest {
             "{\"choices\":[{\"message\":{\"content\":\"personal result\"},\"finish_reason\":\"stop\"}]}",
             "{\"choices\":[{\"message\":{\"content\":\"system result\"},\"finish_reason\":\"stop\"}]}");
         configured.validate(AiProvider.groq, "fake-personal-key");
-        assertEquals("personal result", configured.generate(AiProvider.groq, "fake-personal-key", "prompt"));
-        assertEquals("system result", configured.generate(AiProvider.groq, "fake-system-key", "prompt"));
+        assertEquals("personal result", configured.generate(AiProvider.groq, "fake-personal-key", GRADE));
+        assertEquals("system result", configured.generate(AiProvider.groq, "fake-system-key", GRADE));
         var requests = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
         verify(http, times(3)).send(requests.capture(), any());
         assertEquals("https://example.test/custom/models", requests.getAllValues().get(0).uri().toString());
@@ -61,11 +76,11 @@ class AiProviderClientTest {
             assertEquals("POST", request.method());
         }
     }
-    @ParameterizedTest @ValueSource(ints = {401, 402, 403, 404, 408, 429, 500, 502, 503, 504})
+    @ParameterizedTest @ValueSource(ints = {401, 402, 403, 404, 408, 413, 429, 500, 502, 503, 504})
     void operationalStatusCanFallbackWithoutLeakingProviderBody(int status) {
         when(response.statusCode()).thenReturn(status);
         when(response.body()).thenReturn("provider body with fake-secret");
-        var error = assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.groq, "fake-secret", "prompt"));
+        var error = assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.groq, "fake-secret", GRADE));
         assertTrue(error.isOperational()); assertFalse(error.toString().contains("fake-secret"));
     }
     @Test void depletedPersonalGeminiCreditsFallBackToPersonalGroq() throws Exception {
@@ -80,7 +95,7 @@ class AiProviderClientTest {
             "{\"choices\":[{\"message\":{\"content\":\"result\"},\"finish_reason\":\"stop\"}]}");
         var router = new AiGradingRouter(connections, client, "system-gemini", "system-groq");
 
-        assertEquals("result", router.generate("prompt", author));
+        assertEquals("result", router.generate(GRADE, author));
 
         var requests = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
         verify(http, times(2)).send(requests.capture(), any());
@@ -88,35 +103,84 @@ class AiProviderClientTest {
         assertEquals("https://example.test/groq/chat/completions", requests.getAllValues().get(1).uri().toString());
         assertEquals("Bearer personal-groq", requests.getAllValues().get(1).headers().firstValue("Authorization").orElseThrow());
     }
+    @Test void depletedRubricCreditsUseSystemGroqWithoutJsonModeOrPersonalKeys() throws Exception {
+        var connections = mock(AiConnectionService.class);
+        var house = mock(AiHouseModelClient.class);
+        var router = new AiGradingRouter(connections, client, house, "system-gemini", "system-groq");
+        when(response.statusCode()).thenReturn(402, 200);
+        when(response.body()).thenReturn("{\"error\":{\"code\":402}}",
+            "{\"choices\":[{\"message\":{\"content\":\"Score 0.9 - Exemplar\"},\"finish_reason\":\"stop\"}]}");
+
+        assertEquals("Score 0.9 - Exemplar", router.generate(AiPrompt.rubric("rubric prompt"), null));
+
+        var requests = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
+        verify(http, times(2)).send(requests.capture(), any());
+        var gemini = requests.getAllValues().getFirst();
+        assertEquals("system-gemini", gemini.headers().firstValue("x-goog-api-key").orElseThrow());
+        assertNull(gemini.uri().getQuery());
+        assertFalse(requestJson(gemini).path("generationConfig").has("responseMimeType"));
+        var groq = requests.getAllValues().getLast();
+        assertEquals("Bearer system-groq", groq.headers().firstValue("Authorization").orElseThrow());
+        var body = requestJson(groq);
+        assertFalse(body.has("response_format"));
+        assertEquals("rubric prompt", body.path("messages").path(0).path("content").asText());
+        verify(house).isAvailable();
+        verifyNoInteractions(connections);
+    }
     @Test void googleInvalidKeyHttp400IsOperationalButBadRequestIsNot() {
         when(response.statusCode()).thenReturn(400);
         when(response.body()).thenReturn("{\"error\":{\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}");
-        assertTrue(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", "prompt")).isOperational());
+        assertTrue(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", GRADE)).isOperational());
         when(response.body()).thenReturn("{\"error\":{\"message\":\"bad request\"}}");
-        assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", "prompt")).isOperational());
+        assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", GRADE)).isOperational());
+    }
+    @ParameterizedTest @ValueSource(strings = {
+        "API key not valid. Please pass a valid API key.",
+        "The input token count exceeds the maximum number of tokens allowed.",
+        "Model is not supported for generateContent",
+        "Request too large for this model"
+    })
+    void providerKeyOrCapacityProblemsCanUseAnotherProvider(String message) {
+        when(response.statusCode()).thenReturn(400);
+        when(response.body()).thenReturn("{\"error\":{\"message\":\"" + message + "\"}}");
+        var error = assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", GRADE));
+        assertTrue(error.isOperational());
+        assertFalse(error.getMessage().contains(message));
+    }
+    @Test void unsupportedJsonOutputOnAPersonalModelCanFallBackToTheSchool() {
+        var connections = AiTestProvider.signedIn(7);
+        when(connections.credential(7, AiProvider.groq)).thenReturn(java.util.Optional.of("personal-groq"));
+        when(response.statusCode()).thenReturn(400, 200);
+        when(response.body()).thenReturn(
+                "{\"error\":{\"message\":\"This model does not support response_format json_object\"}}",
+                "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"{\\\"hint\\\":\\\"Try again\\\"}\"}]}}]}");
+        var router = new AiGradingRouter(connections, client, "system-gemini", "");
+        assertEquals("{\"hint\":\"Try again\"}", router.generateForCurrentUser(AiPrompt.json("hint")));
     }
     @SuppressWarnings("unchecked")
     @Test void timeoutFallsBackAndInterruptStopsWithoutLeakingCause() throws Exception {
         when(http.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
             .thenThrow(new HttpTimeoutException("fake-secret"));
-        assertTrue(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", "prompt")).isOperational());
+        assertTrue(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", GRADE)).isOperational());
         doThrow(new InterruptedException("fake-secret")).when(http)
             .send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
         try {
-            assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", "prompt")).isOperational());
+            assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", GRADE)).isOperational());
             assertTrue(Thread.currentThread().isInterrupted());
         } finally { Thread.interrupted(); }
     }
-    @Test void safetyRefusalsAndMalformedBodiesCannotFallback() {
-        for (String body : new String[] {"{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}", "broken", "null", "{}"}) {
+    @Test void malformedBodiesCanFallbackButExplicitSafetyRefusalsCannot() {
+        for (String body : new String[] {"broken", "null", "{}"}) {
             when(response.body()).thenReturn(body);
-            assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", "prompt")).isOperational());
+            assertTrue(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", GRADE)).isOperational());
         }
+        when(response.body()).thenReturn("{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}");
+        assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.gemini, "key", GRADE)).isOperational());
         when(response.body()).thenReturn("{\"choices\":[{\"finish_reason\":\"content_filter\"}]}");
-        assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.groq, "key", "prompt")).isOperational());
+        assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.groq, "key", GRADE)).isOperational());
         when(response.statusCode()).thenReturn(403);
         when(response.body()).thenReturn("{\"error\":{\"code\":\"content_policy_violation\"}}");
-        assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.groq, "key", "prompt")).isOperational());
+        assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.groq, "key", GRADE)).isOperational());
     }
     @Test void keyValidationOnlyGetsMetadataAndDoesNotGenerateStudentContent() throws Exception {
         when(response.body()).thenReturn("{\"models\":[]}");
@@ -134,8 +198,8 @@ class AiProviderClientTest {
     }
     @Test void groqBudgetsGrowThenCompressWithoutChangingTheGradingPrompt() throws Exception {
         when(response.body()).thenReturn("{\"choices\":[{\"message\":{\"content\":\"result\"},\"finish_reason\":\"stop\"}]}");
-        client.generate(AiProvider.groq, "key", "unchanged prompt", 2);
-        client.generate(AiProvider.groq, "key", "unchanged prompt", 7);
+        client.generate(AiProvider.groq, "key", AiPrompt.grading("unchanged prompt", 2));
+        client.generate(AiProvider.groq, "key", AiPrompt.grading("unchanged prompt", 7));
         var requests = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
         verify(http, times(2)).send(requests.capture(), any());
         var normal = requestJson(requests.getAllValues().get(0));
@@ -149,10 +213,10 @@ class AiProviderClientTest {
     }
     @Test void overflowNeverCallsGroqAndGeminiRequestRemainsUnchanged() throws Exception {
         assertTrue(assertThrows(AiProviderFailure.class,
-            () -> client.generate(AiProvider.groq, "key", "prompt", 18)).isOperational());
+            () -> client.generate(AiProvider.groq, "key", AiPrompt.grading("prompt", 18))).isOperational());
         verifyNoInteractions(http);
         when(response.body()).thenReturn("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"result\"}]}}]}");
-        client.generate(AiProvider.gemini, "key", "prompt", 18);
+        client.generate(AiProvider.gemini, "key", AiPrompt.grading("prompt", 18));
         var requests = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
         verify(http).send(requests.capture(), any());
         var body = requestJson(requests.getValue());
@@ -162,9 +226,9 @@ class AiProviderClientTest {
     }
     @Test void explicitTruncationFallsBackEvenWithParseableJsonButSafetyStillStops() {
         when(response.body()).thenReturn("{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"{}\"}}]}");
-        assertTrue(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.groq, "key", "prompt")).isOperational());
+        assertTrue(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.groq, "key", GRADE)).isOperational());
         when(response.body()).thenReturn("{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"refusal\":\"Declined\",\"content\":\"{}\"}}]}");
-        assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.groq, "key", "prompt")).isOperational());
+        assertFalse(assertThrows(AiProviderFailure.class, () -> client.generate(AiProvider.groq, "key", GRADE)).isOperational());
     }
     private com.fasterxml.jackson.databind.JsonNode requestJson(HttpRequest request) throws Exception {
         var subscriber = HttpResponse.BodySubscribers.ofString(java.nio.charset.StandardCharsets.UTF_8);

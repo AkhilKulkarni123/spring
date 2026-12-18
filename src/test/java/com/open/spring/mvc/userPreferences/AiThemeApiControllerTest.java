@@ -10,7 +10,8 @@ import org.springframework.security.core.userdetails.User;
 import org.springframework.security.core.userdetails.UserDetails;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiProvider;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.open.spring.mvc.aiconnections.AiProviderFailure;
 import com.open.spring.mvc.aiconnections.AiRequestGuard;
 import com.open.spring.mvc.person.Person;
@@ -21,9 +22,9 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class AiThemeApiControllerTest {
-    private final AiGradingRouter router = mock(AiGradingRouter.class);
+    private final AiTestProvider provider = new AiTestProvider();
     private final PersonJpaRepository people = mock(PersonJpaRepository.class);
-    private final AiThemeApiController controller = new AiThemeApiController(router, mock(AiRequestGuard.class), people);
+    private final AiThemeApiController controller = new AiThemeApiController(provider.router, mock(AiRequestGuard.class), people);
     private final Person alice = mock(Person.class);
     private final UserDetails aliceLogin = User.withUsername("alice").password("x").build();
     private final MockHttpServletRequest request = new MockHttpServletRequest();
@@ -39,7 +40,7 @@ class AiThemeApiControllerTest {
     }
 
     @Test void usesTheStudentsKeysAndReturnsACleanTheme() {
-        when(router.generate(anyString(), same(alice))).thenReturn("""
+        provider.reply("""
             ```json
             {"name":"Rainy Library","description":"Warm wood and lamplight.","background":"#1E1A16",
              "text":"#F3E9DC","accent":"#E0A458","selection":"#5A4632","font":"Georgia","decor":["📚","☔","🕯️"]}
@@ -49,32 +50,33 @@ class AiThemeApiControllerTest {
         assertEquals("#1e1a16", theme.get("background"));
         assertEquals(AiThemeValidator.FONTS.get("georgia"), theme.get("font"));
         assertEquals(List.of("📚", "☔", "🕯️"), theme.get("decor"));
-        verify(router).generate(contains("\"cozy rainy library\""), same(alice));
+        verify(provider.connections).credential(7L, AiProvider.gemini);
+        assertTrue(provider.prompt().text().contains("\"cozy rainy library\""));
     }
 
     @Test void themeSetsTextSizeAndButtonStyleWithinTheAllowedValues() {
-        when(router.generate(anyString(), any())).thenReturn("{\"size\":15,\"buttonStyle\":\"Rounded\"}");
+        provider.reply("{\"size\":15,\"buttonStyle\":\"Rounded\"}");
         Map<?, ?> theme = (Map<?, ?>) post("soft");
         assertEquals(15, theme.get("size"));
         assertEquals("rounded-all", theme.get("buttonStyle"));
-        verify(router).generate(contains("buttonStyle"), any());
+        assertTrue(provider.prompt().text().contains("buttonStyle"));
     }
 
     @Test void aBadSizeOrButtonStyleCantMakeThePageHardToUse() {
-        when(router.generate(anyString(), any())).thenReturn("{\"size\":4,\"buttonStyle\":\"<b>\"}");
+        provider.reply("{\"size\":4,\"buttonStyle\":\"<b>\"}");
         Map<?, ?> tiny = (Map<?, ?>) post("tiny");
         assertEquals(13, tiny.get("size"));
         assertEquals("default", tiny.get("buttonStyle"));
 
-        when(router.generate(anyString(), any())).thenReturn("{\"size\":72}");
+        provider.reply("{\"size\":72}");
         assertEquals(16, ((Map<?, ?>) post("huge")).get("size"));
 
-        when(router.generate(anyString(), any())).thenReturn("{\"size\":\"big\"}");
+        provider.reply("{\"size\":\"big\"}");
         assertEquals(14, ((Map<?, ?>) post("words")).get("size"));
     }
 
     @Test void aiLogLinesAreTaggedAsAThemeNotASubmission() {
-        when(router.generate(anyString(), any())).thenAnswer(call -> {
+        when(provider.client.generate(any(), any(), any())).thenAnswer(call -> {
             assertEquals("ai-theme:7", MDC.get("aiSubmissionId"));
             return "{}";
         });
@@ -91,23 +93,21 @@ class AiThemeApiControllerTest {
         assertEquals(401, controller.generate(null, Map.of("prompt", "x"), request).getStatusCode().value());
         assertEquals(400, post("   "));
         assertEquals(400, post("a".repeat(AiThemeApiController.MAX_PROMPT + 1)));
-        verifyNoInteractions(router);
+        verifyNoInteractions(provider.client, provider.connections);
     }
 
     @Test void limitsEachStudentPerHour() {
-        when(router.generate(anyString(), any())).thenReturn("{}");
+        provider.reply("{}");
         for (int i = 0; i < AiThemeApiController.PER_HOUR; i++) assertInstanceOf(Map.class, post("ocean"));
         assertEquals(429, post("ocean"));
     }
 
     @Test void reportsAiFailuresHonestly() {
-        when(router.generate(anyString(), any())).thenThrow(new AiProviderFailure(true, "quota"));
+        provider.fail(new AiProviderFailure(true, "quota"));
         assertEquals(503, post("ocean"));
-        reset(router);
-        when(router.generate(anyString(), any())).thenThrow(new AiProviderFailure(false, "safety"));
+        provider.fail(new AiProviderFailure(false, "safety"));
         assertEquals(422, post("ocean"));
-        reset(router);
-        when(router.generate(anyString(), any())).thenReturn("Sorry, I can't do that.");
+        provider.reply("Sorry, I can't do that.");
         assertEquals(502, post("ocean"));
     }
 

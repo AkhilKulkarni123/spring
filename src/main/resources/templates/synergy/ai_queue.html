@@ -22,6 +22,8 @@
 
     <div id="panelQueue">
     <div class="g-stats" id="queueStats"></div>
+    <div class="g-sub" th:if="${isStaff}">Grade now and AI Regrade try your personal Gemini and Groq keys first, if connected.
+        Run queue now uses only school providers: OCS Intelligence (if configured) → system Gemini → system Groq.</div>
     <div class="g-toolbar" th:if="${isStaff}">
         <input type="text" class="g-search" id="submitterSearch" placeholder="Search by student name or username"
             aria-label="Search queue by student name or username">
@@ -47,8 +49,9 @@
     </div>
 
     <div id="panelNight" hidden th:if="${isStaff}">
-        <div class="g-sub">At night, grading tries the school GPU model first. If it is unconfigured or unavailable, it uses
-            personal Gemini → personal Groq → system Gemini → system Groq. API fallback may use account quota or incur charges.</div>
+        <div class="g-sub">Scheduled runs, Run night pass now and automatic rubrics use only school providers:
+            OCS Intelligence (or the configured house model) → system Gemini → system Groq.
+            Missing providers are skipped. Fallback may use school quota or incur charges.</div>
         <div class="g-stats mt-2" id="nightStats"></div>
         <div class="g-panel">
             <b>Last run</b>
@@ -86,8 +89,10 @@
                     <label>Primary model<br><select id="ngPrimary" class="g-input"></select></label>
                     <label>Backup model (optional)<br><select id="ngBackup" class="g-input"></select></label>
                 </div>
-                <label class="d-block mt-2">Timeout per request (seconds)<br>
+                <label class="d-block mt-2">Background timeout per request (seconds)<br>
                     <input type="number" id="ngTimeout" class="g-input" min="30" max="3600" step="1"></label>
+                <div class="g-sub">Select a primary model to use this server, even outside the night window.
+                    Interactive requests share their task timeout across the primary and backup models.</div>
 
                 <div class="g-toolbar mt-3">
                     <button type="submit" class="g-btn primary" id="ngSave">Save</button>

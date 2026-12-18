@@ -3,11 +3,8 @@ package com.open.spring.mvc.assignments;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.net.InetSocketAddress;
@@ -19,11 +16,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.open.spring.mvc.S3uploads.FileHandler;
-import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiPrompt;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.sun.net.httpserver.HttpServer;
 
 /**
@@ -35,7 +32,7 @@ class AssignmentAiGradingRunnerSelectionTest {
     private static final String HACK = "Question: Popcorn Hack #1\nPrint 1 to 3.\n\nAnswer (runner: hack-1):\n\nfor i in range(1, 4): print(i)";
 
     private final ObjectMapper mapper = new ObjectMapper();
-    private final AiGradingRouter router = mock(AiGradingRouter.class);
+    private final AiTestProvider provider = new AiTestProvider();
     private final AtomicReference<Map<String, Object>> gistFiles = new AtomicReference<>();
     private HttpServer github;
 
@@ -49,8 +46,8 @@ class AssignmentAiGradingRunnerSelectionTest {
             exchange.close();
         });
         github.start();
-        when(router.generate(anyString(), isNull(), anyInt()))
-                .thenAnswer(call -> call.<Integer>getArgument(2) == 0 ? SixBandGradingFixtures.completeAssignment()
+        when(provider.client.generate(any(), any(), any()))
+                .thenAnswer(call -> call.<AiPrompt>getArgument(2).hackCount() == 0 ? SixBandGradingFixtures.completeAssignment()
                     : SixBandGradingFixtures.response(.55, java.util.List.of(
                     SixBandGradingFixtures.component("Popcorn Hack 1",1,.9),
                     SixBandGradingFixtures.component("Popcorn Hack 2",0,0))));
@@ -138,13 +135,11 @@ class AssignmentAiGradingRunnerSelectionTest {
     }
 
     private String sentPrompt() {
-        ArgumentCaptor<String> prompt = ArgumentCaptor.forClass(String.class);
-        verify(router, org.mockito.Mockito.atLeastOnce()).generate(prompt.capture(), isNull(), anyInt());
-        return prompt.getValue();
+        return provider.prompt().text();
     }
 
     private AssignmentAiGradingService grader() {
-        return new AssignmentAiGradingService(mapper, mock(FileHandler.class), router,
+        return new AssignmentAiGradingService(mapper, mock(FileHandler.class), provider.router,
                 "http://127.0.0.1:" + github.getAddress().getPort(), "", "");
     }
 

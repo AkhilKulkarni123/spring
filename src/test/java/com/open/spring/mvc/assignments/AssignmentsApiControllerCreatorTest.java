@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -27,6 +28,7 @@ import org.springframework.security.core.userdetails.User;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import com.open.spring.mvc.aiconnections.AiHouseSettingsRepository;
 import com.open.spring.mvc.assignments.AssignmentsApiController.AssignmentDto;
 import com.open.spring.mvc.groups.CourseGroupProperties;
 import com.open.spring.mvc.groups.Groups;
@@ -687,9 +689,9 @@ class AssignmentsApiControllerCreatorTest {
             Assignment assignment = assignment("Score 0.9 — Strong / Exceptional\nGreat.\nScore 0.8 — Adequate\nFine.");
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment));
-            when(rubricService.generateRubric(any(), any(), any(), eq(1.0))).thenReturn(READY_RUBRIC);
+            when(rubricService.generateRubric(any(), any(), any(), eq(1.0), isNull())).thenReturn(READY_RUBRIC);
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
-            when(aiGradingService.grade(any()))
+            when(aiGradingService.grade(any(), isNull()))
                     .thenReturn(AssignmentAiGradingService.GradeResult.graded(0.9, 4, "Completed work.", false));
 
             service().runOnce();
@@ -706,10 +708,10 @@ class AssignmentsApiControllerCreatorTest {
             Assignment assignment = assignment(Assignment.DEFAULT_AI_RUBRIC);
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment));
-            when(rubricService.generateRubric(eq("Inheritance"), anyString(), isNull(), eq(1.0))).thenReturn(READY_RUBRIC);
+            when(rubricService.generateRubric(eq("Inheritance"), anyString(), isNull(), eq(1.0), isNull())).thenReturn(READY_RUBRIC);
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
             AssignmentAiGradingService.GradeResult graded = AssignmentAiGradingService.GradeResult.graded(0.85, 3, "Good.", false);
-            when(aiGradingService.grade(any())).thenReturn(graded);
+            when(aiGradingService.grade(any(), isNull())).thenReturn(graded);
 
             service().runOnce();
 
@@ -722,11 +724,11 @@ class AssignmentsApiControllerCreatorTest {
         void leavesSubmissionsFlaggedWhenRubricStillUnavailable() throws Exception {
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment(Assignment.DEFAULT_AI_RUBRIC)));
-            when(rubricService.generateRubric(any(), any(), any(), any())).thenReturn(null);
+            when(rubricService.generateRubric(any(), any(), any(), any(), isNull())).thenReturn(null);
 
             service().runOnce();
 
-            verify(aiGradingService, never()).grade(any());
+            verify(aiGradingService, never()).grade(any(), any());
             verifyNoInteractions(gradingService);
         }
 
@@ -739,8 +741,22 @@ class AssignmentsApiControllerCreatorTest {
 
             service().runOnce();
 
-            verify(aiGradingService, never()).grade(any());
+            verify(aiGradingService, never()).grade(any(), any());
             verifyNoInteractions(gradingService);
+        }
+
+        @Test
+        void gradeNowUsesTheRequestingTeacherForBothTheMissingRubricAndTheSingleGrade() throws Exception {
+            Person teacher = AssignmentCreatorFixtures.teacher(8L, "teacher");
+            when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
+            when(jdbcTemplate.queryForObject(anyString(), eq(Long.class), eq(10L))).thenReturn(1L);
+            when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment(Assignment.DEFAULT_AI_RUBRIC)));
+            when(rubricService.generateRubric(any(), any(), any(), eq(1.0), eq(teacher))).thenReturn(READY_RUBRIC);
+            when(aiGradingService.grade(any(), eq(teacher)))
+                    .thenReturn(AssignmentAiGradingService.GradeResult.graded(0.85, 3, "Good.", false));
+
+            assertEquals("graded", service().gradeNow(10L, teacher).status());
+            verify(gradingService).recordAiGrade(eq(10L), eq(AssignmentSubmission.FIRST_REVISION), any());
         }
 
         @Test
@@ -748,7 +764,7 @@ class AssignmentsApiControllerCreatorTest {
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment(READY_RUBRIC)));
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
-            when(aiGradingService.grade(any()))
+            when(aiGradingService.grade(any(), isNull()))
                     .thenReturn(AssignmentAiGradingService.GradeResult.graded(0.85, 3, "Good.", false));
             org.mockito.Mockito.doReturn(GradingResult.of(GradingOutcome.MANUAL_OVERRIDE_KEPT,
                     new SubmissionGradingState(10L, 1, 0.95, "Teacher", null, 0.85, "Good.", 3, true, 0.95, "Teacher", false, null)))
@@ -766,7 +782,7 @@ class AssignmentsApiControllerCreatorTest {
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment(READY_RUBRIC)));
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
-            when(aiGradingService.grade(any()))
+            when(aiGradingService.grade(any(), isNull()))
                     .thenReturn(AssignmentAiGradingService.GradeResult.notGradeable("No readable content"));
 
             service().runOnce();
@@ -780,7 +796,7 @@ class AssignmentsApiControllerCreatorTest {
             flagged(10L);
             when(assignmentRepo.findById(1L)).thenReturn(Optional.of(assignment(READY_RUBRIC)));
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(submission(10L, true)));
-            when(aiGradingService.grade(any()))
+            when(aiGradingService.grade(any(), isNull()))
                     .thenReturn(AssignmentAiGradingService.GradeResult.failed("Gemini returned HTTP 503"));
 
             service().runOnce();
@@ -801,7 +817,7 @@ class AssignmentsApiControllerCreatorTest {
             AssignmentSubmission bad = submission(11L, false);
             when(submissionRepo.findById(10L)).thenReturn(Optional.of(good));
             when(submissionRepo.findById(11L)).thenReturn(Optional.of(bad));
-            when(aiGradingService.grade(any())).thenAnswer(call -> ((AssignmentSubmission) call.getArgument(0)).getId() == 10L
+            when(aiGradingService.grade(any(), isNull())).thenAnswer(call -> ((AssignmentSubmission) call.getArgument(0)).getId() == 10L
                     ? AssignmentAiGradingService.GradeResult.graded(0.8, 3, "Good.", false)
                     : AssignmentAiGradingService.GradeResult.failed("Gemini returned HTTP 503"));
 
@@ -813,7 +829,7 @@ class AssignmentsApiControllerCreatorTest {
             }
 
             assertEquals(new AssignmentAiRegradeService.FixGradesStatus(false, 2, 2, 1, 1), service.getFixStatus());
-            verify(aiGradingService, org.mockito.Mockito.times(2)).grade(any());
+            verify(aiGradingService, org.mockito.Mockito.times(2)).grade(any(), isNull());
             verify(gradingService).recordAiGrade(eq(10L), eq(AssignmentSubmission.FIRST_REVISION), any());
             verify(gradingService, never()).recordAiGrade(eq(11L), anyInt(), any());
             verify(gradingService, never()).flagForAiRegrade(any(), anyInt());
@@ -826,7 +842,8 @@ class AssignmentsApiControllerCreatorTest {
 
         private AssignmentAiRegradeService service() {
             return new AssignmentAiRegradeService(submissionRepo, assignmentRepo,
-                    new SubmissionAiGrader(aiGradingService, gradingService, org.mockito.Mockito.mock(GradeReviewService.class)), gradingService, rubricService, jdbcTemplate);
+                    new SubmissionAiGrader(aiGradingService, gradingService, mock(GradeReviewService.class)),
+                    gradingService, rubricService, jdbcTemplate, mock(AiHouseSettingsRepository.class));
         }
 
         private static SubmissionGradingState aiGradedState(Long id, AssignmentAiGradingService.GradeResult result) {

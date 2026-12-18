@@ -18,7 +18,7 @@ import jakarta.annotation.PreDestroy;
 
 /**
  * Runs similarity scans one at a time on a background thread, so a scan never holds a request open
- * and the AI (the house model's GPUs first) gets one scan's pairs at a time. Remembers which assignments have a
+ * and the AI gets one scan's pairs at a time. Remembers which assignments have a
  * scan queued or running, so two clicks can't start two.
  */
 @Component

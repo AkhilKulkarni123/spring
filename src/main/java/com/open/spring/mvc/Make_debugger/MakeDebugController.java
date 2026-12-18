@@ -1,5 +1,7 @@
 package com.open.spring.mvc.Make_debugger;
 
+import java.nio.charset.StandardCharsets;
+
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -25,8 +27,7 @@ public class MakeDebugController {
     @PostMapping("/upload")
     public String analyzeFile(@RequestParam("file") MultipartFile file) {
         try {
-            String content = new String(file.getBytes());
-            return service.analyzeLog(content);
+            return service.analyzeLog(new String(file.getBytes(), StandardCharsets.UTF_8));
         } catch (Exception e) {
             return "File processing failed: " + e.getMessage();
         }

@@ -105,7 +105,7 @@ public class AssignmentSubmissionUploadService {
             selfAssessmentReflection);
 
         // Best-effort: a grading failure never fails the upload; the revision is queued for a retry.
-        aiGrader.autoGrade(savedSubmission);
+        aiGrader.autoGrade(savedSubmission, authenticatedUser);
 
         return buildResponse(
             assignment,

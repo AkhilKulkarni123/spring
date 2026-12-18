@@ -1,65 +1,41 @@
 package com.open.spring.mvc.automaticFRQFeedback;
 
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestTemplate;
-
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.core.JsonProcessingException;
-
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.open.spring.mvc.aiconnections.AiAnswer;
+import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiPrompt;
+import com.open.spring.mvc.aiconnections.AiProviderFailure;
+import com.open.spring.mvc.assignments.AssignmentSubmissionJPA;
+import com.open.spring.mvc.assignments.SubmissionGradingService;
+import com.open.spring.mvc.synergy.SynergyGradeJpaRepository;
+
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 @Service
 @Slf4j
+@RequiredArgsConstructor
 public class GeminiFeedbackService {
 
-    @Value("${gemini.api.key}")
-    private String apiKey;
-
-    @Value("${gemini.api.url:https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent}")
-    private String apiUrl;
-
-    private final RestTemplate restTemplate;
+    private final AiGradingRouter router;
     private final ObjectMapper objectMapper;
-    
-    @Autowired
-    private FeedbackRepository feedbackRepository;
+    private final FeedbackRepository feedbackRepository;
+    private final AssignmentSubmissionJPA submissionRepo;
+    private final SubmissionGradingService gradingService;
+    private final SynergyGradeJpaRepository gradesRepo;
 
-    @Autowired
-    private com.open.spring.mvc.assignments.AssignmentSubmissionJPA submissionRepo;
-
-    @Autowired
-    private com.open.spring.mvc.assignments.SubmissionGradingService gradingService;
-
-    @Autowired
-    private com.open.spring.mvc.synergy.SynergyGradeJpaRepository gradesRepo;
-    
-    public GeminiFeedbackService(RestTemplate restTemplate, ObjectMapper objectMapper) {
-        this.restTemplate = restTemplate;
-        this.objectMapper = objectMapper;
-    }
+    private record Assessment(String raw, FeedbackResponse feedback) {}
 
     /**
-     * Evaluate a submission with Gemini, persist structured feedback, and update submission grade.
+     * Evaluate a submission, persist structured feedback, and update the submission grade.
      * Returns the saved Feedback entity.
      */
     @Transactional
-    public Feedback evaluateAndPersistForSubmission(Long submissionId) throws Exception {
+    public Feedback evaluateAndPersistForSubmission(Long submissionId) {
         var submissionOpt = submissionRepo.findById(submissionId);
         if (submissionOpt.isEmpty()) {
             throw new IllegalArgumentException("Submission not found: " + submissionId);
@@ -74,7 +50,6 @@ public class GeminiFeedbackService {
         Integer maxScore = assignment != null && assignment.getPoints() != null ? assignment.getPoints().intValue() : 1;
         String rubric = assignment != null ? (assignment.getDescription() == null ? assignment.getName() : assignment.getDescription()) : "";
 
-        // Extract submission text for Gemini — content is now a JSON map
         java.util.Map<String, Object> contentMap = submission.getContent();
         String submissionText = "";
         if (contentMap != null) {
@@ -83,10 +58,9 @@ public class GeminiFeedbackService {
             submissionText = (url != null ? String.valueOf(url) : "") + (notes != null && !String.valueOf(notes).isEmpty() ? "\n" + notes : "");
         }
 
-        // Call Gemini
         String prompt = buildPrompt(year, questionNumber, topic, submissionText, rubric, maxScore);
-        String raw = callGeminiAPI(prompt);
-        FeedbackResponse parsed = parseAndValidate(raw);
+        Assessment assessment = router.generateForCurrentUser(AiPrompt.text(prompt), this::parseAndValidate);
+        FeedbackResponse parsed = assessment.feedback();
 
         // Serialize structured parts to JSON for storage
         String breakdownJson = toJsonSafe(parsed.getBreakdown());
@@ -113,11 +87,10 @@ public class GeminiFeedbackService {
                                    overallJson,
                                    strengthsJson,
                                    areasJson,
-                                   raw);
+                                   assessment.raw());
 
         Feedback saved = feedbackRepository.save(fb);
 
-        // Recorded as the AI grade for the revision Gemini read; a manual override stays effective.
         String shortFeedback = parsed.getOverallFeedback() != null && !parsed.getOverallFeedback().isEmpty()
                 ? String.join("; ", parsed.getOverallFeedback().subList(0, Math.min(3, parsed.getOverallFeedback().size())))
                 : null;
@@ -126,7 +99,7 @@ public class GeminiFeedbackService {
                 com.open.spring.mvc.assignments.AssignmentAiGradingService.GradeResult.graded(normalized, null, shortFeedback, false))
                 .outcome();
         if (outcome != com.open.spring.mvc.assignments.GradingOutcome.AI_GRADE_APPLIED) {
-            log.info("Gemini grade for submission {} not made effective: {}", submissionId, outcome);
+            log.info("AI grade for submission {} not made effective: {}", submissionId, outcome);
             return saved;
         }
 
@@ -210,83 +183,18 @@ public class GeminiFeedbackService {
         );
     }
 
-    private String callGeminiAPI(String prompt) throws Exception {
-        String url = apiUrl + "?key=" + apiKey;
-
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.APPLICATION_JSON);
-
-        Map<String, Object> requestBody = new HashMap<>();
-
-        List<Map<String, Object>> contents = new ArrayList<>();
-        Map<String, Object> content = new HashMap<>();
-
-        List<Map<String, String>> parts = new ArrayList<>();
-        Map<String, String> part = new HashMap<>();
-        part.put("text", prompt);
-        parts.add(part);
-
-        content.put("parts", parts);
-        contents.add(content);
-        requestBody.put("contents", contents);
-
-        HttpEntity<Map<String, Object>> entity = new HttpEntity<>(requestBody, headers);
-
-        ResponseEntity<String> response = restTemplate.exchange(
-            url,
-            HttpMethod.POST,
-            entity,
-            String.class
-        );
-
-        if (response.getStatusCode() == HttpStatus.OK) {
-            return extractTextFromGeminiResponse(response.getBody());
-        } else {
-            throw new RuntimeException("Gemini API returned status: " + response.getStatusCode());
+    private Assessment parseAndValidate(String text) {
+        FeedbackResponse feedback;
+        try {
+            feedback = objectMapper.treeToValue(AiAnswer.jsonObject(objectMapper, text), FeedbackResponse.class);
+        } catch (JsonProcessingException e) {
+            throw new AiProviderFailure.InvalidAnswer("The AI returned invalid feedback.");
         }
-    }
-
-    private String extractTextFromGeminiResponse(String responseBody) throws Exception {
-        JsonNode root = objectMapper.readTree(responseBody);
-        JsonNode candidates = root.get("candidates");
-
-        if (candidates != null && candidates.isArray() && candidates.size() > 0) {
-            JsonNode firstCandidate = candidates.get(0);
-            JsonNode content = firstCandidate.get("content");
-            if (content == null || content.isNull()) {
-                throw new RuntimeException("Gemini response missing content node");
-            }
-            JsonNode parts = content.get("parts");
-
-            if (parts != null && parts.isArray() && parts.size() > 0) {
-                JsonNode text = parts.get(0).get("text");
-                if (text != null && !text.isNull()) {
-                    return text.asText();
-                }
-            }
+        if (feedback.getTotalScore() == null || feedback.getMaxScore() == null
+                || feedback.getBreakdown() == null || feedback.getOverallFeedback() == null
+                || feedback.getBreakdown().isEmpty()) {
+            throw new AiProviderFailure.InvalidAnswer("The AI returned incomplete feedback.");
         }
-
-        throw new RuntimeException("Unable to extract text from Gemini response");
-    }
-
-    private FeedbackResponse parseAndValidate(String responseText) throws Exception {
-        // Remove markdown code blocks if present
-        String cleanText = responseText.trim()
-            .replaceAll("```json\\n?", "")
-            .replaceAll("```\\n?", "");
-
-        FeedbackResponse feedback = objectMapper.readValue(cleanText, FeedbackResponse.class);
-
-        // Validate required fields
-        if (feedback.getTotalScore() == null || feedback.getMaxScore() == null ||
-            feedback.getBreakdown() == null || feedback.getOverallFeedback() == null) {
-            throw new IllegalArgumentException("Missing required fields in feedback response");
-        }
-
-        if (feedback.getBreakdown().isEmpty()) {
-            throw new IllegalArgumentException("Breakdown cannot be empty");
-        }
-
-        return feedback;
+        return new Assessment(text, feedback);
     }
 }

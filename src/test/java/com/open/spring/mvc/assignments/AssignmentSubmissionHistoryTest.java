@@ -443,12 +443,12 @@ class AssignmentSubmissionHistoryTest {
             AssignmentSubmission current = revisedTwice();
 
             controller.restoreSubmissionVersion(7L, version(7L, 1), login("alice"));
-            verify(aiGrader()).autoGrade(same(current));
+            verify(aiGrader()).autoGrade(same(current), same(alice));
 
             when(gradingService.revise(any(), any(), any())).thenReturn(GradingResult.of(GradingOutcome.CONTENT_UNCHANGED, null));
             var unchanged = controller.restoreSubmissionVersion(7L, version(7L, 1), login("alice"));
             assertEquals(GradingOutcome.CONTENT_UNCHANGED, ((GradingResponse) unchanged.getBody()).outcome());
-            verify(aiGrader(), times(1)).autoGrade(any());
+            verify(aiGrader(), times(1)).autoGrade(any(), any());
         }
 
         @Test

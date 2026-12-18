@@ -4,12 +4,10 @@ import static com.open.spring.mvc.assignments.AssignmentCreatorFixtures.assignme
 import static com.open.spring.mvc.assignments.AssignmentCreatorFixtures.student;
 import static com.open.spring.mvc.assignments.AssignmentCreatorFixtures.submission;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -32,7 +30,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.open.spring.mvc.S3uploads.FileHandler;
-import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.open.spring.mvc.groups.Groups;
 import com.open.spring.mvc.groups.Submitter;
 import com.open.spring.mvc.person.Person;
@@ -48,7 +46,7 @@ class AssignmentAiGradingOwnFileTest {
     private static final String STORED =
             "assignment-submissions/hw-1/1700000000000_0f8fad5b-d9cb-469f-a165-70867728950e_answer.txt";
 
-    private final AiGradingRouter router = mock(AiGradingRouter.class);
+    private final AiTestProvider provider = new AiTestProvider();
     private final FileHandler files = mock(FileHandler.class);
     private final Person author = student(1L, "student");
     private AssignmentAiGradingService grader;
@@ -56,11 +54,11 @@ class AssignmentAiGradingOwnFileTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        grader = new AssignmentAiGradingService(new ObjectMapper(), files, router, "https://github-api.test", "", "");
+        grader = new AssignmentAiGradingService(new ObjectMapper(), files, provider.router, "https://github-api.test", "", "");
         assignment = assignment(1L, "hw-1");
         assignment.setHackWeights(AssignmentRubricService.hackWeightsJson(
             "Hack #1 (Weight: 60%) First task. Hack #2 (Weight: 40%) Second task."));
-        when(router.generate(anyString(), any(), anyInt())).thenReturn(SixBandGradingFixtures.twoHacks());
+        provider.reply(SixBandGradingFixtures.twoHacks());
     }
 
     @Test
@@ -68,7 +66,7 @@ class AssignmentAiGradingOwnFileTest {
         when(files.decodeFile("student", STORED)).thenReturn(encode(WORK));
 
         assertEquals("graded", grader.grade(fileSubmission(author, "student", STORED)).status());
-        verify(router).generate(contains(WORK), same(author), eq(2));
+        assertTrue(provider.prompt().text().contains(WORK));
     }
 
     /** A name the upload routes made keeps its backslash on the server, and S3 treats one as an ordinary character. */
@@ -109,7 +107,7 @@ class AssignmentAiGradingOwnFileTest {
         when(files.decodeFile("student", STORED)).thenReturn(encode(WORK));
 
         assertEquals("graded", grader.grade(fileSubmission(author, "teacher", STORED)).status());
-        verify(router).generate(contains(WORK), same(author), eq(2));
+        assertTrue(provider.prompt().text().contains(WORK));
     }
 
     @ParameterizedTest

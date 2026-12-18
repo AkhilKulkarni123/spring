@@ -1,87 +1,65 @@
 package com.open.spring.mvc.person;
-import com.google.genai.Client;
-import com.google.genai.types.Content;
-import com.google.genai.types.GenerateContentResponse;
-import com.google.gson.Gson;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
-import java.io.IOException;
-import java.util.LinkedList;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.regex.Pattern;
 
-// ... existing imports and class ...
+import org.springframework.stereotype.Service;
+
+import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiPrompt;
+import com.open.spring.mvc.aiconnections.AiProviderFailure;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 
 @Service
+@RequiredArgsConstructor
+@Slf4j
 public class PersonService {
+    private static final Pattern RESULT = Pattern.compile(
+            "(?s)Score:\\s*((?:[0-8](?:\\.\\d+)?|9(?:\\.0+)?)\\s*/\\s*9)\\s+Comments:\\s*(\\S.*)");
+    private final PersonJpaRepository repository;
+    private final AiGradingRouter router;
 
-    @Autowired
-    private PersonJpaRepository repository;
+    private record GradingTask(Person person, String questionUrl, String submissionUrl) {}
+    private record FrqGrade(String score, String comments) {}
 
-    @Value("${GEMINI_API_KEY:}")
-    private String geminiApiKey;
-
-    private final Gson gson = new Gson();
-
+    /** A batch always uses system providers, even when a teacher starts it. */
     public void gradeAllPending() {
-        List<Person> persons = repository.findAll();
-
-        // Using a Queue (FIFO) to collect ALL grading tasks first,
-        // then process them one-by-one.
-        // This keeps the exact same behavior and order as before,
-        // but now we are "some how" using a queue as requested.
-        Queue<GradingTask> taskQueue = new LinkedList<>();
-
-        for (Person p : persons) {
+        Queue<GradingTask> taskQueue = new ArrayDeque<>();
+        for (Person p : repository.findAll()) {
             List<Map<String, Object>> grades = p.getGradesJson();
-            if (grades == null || grades.isEmpty()) continue;
-
-            try {
-                JsonArray entries = gson.toJsonTree(grades).getAsJsonArray();
-                for (JsonElement e : entries) {
-                    JsonObject obj = e.getAsJsonObject();
-
-                    String questionUrl = obj.has("assignment") ? obj.get("assignment").getAsString() : "";
-                    String submissionUrl = obj.has("submission") ? obj.get("submission").getAsString() : "";
-
-                    if (!questionUrl.startsWith("http") || !submissionUrl.startsWith("http")) continue;
-
-                    String assignment = obj.has("assignment") ? obj.get("assignment").getAsString() : "";
-
-                    // Enqueue the task instead of processing immediately
-                    taskQueue.add(new GradingTask(p, questionUrl, submissionUrl, assignment));
+            if (grades == null) continue;
+            for (Map<String, Object> entry : grades) {
+                if (entry != null && entry.get("assignment") instanceof String questionUrl
+                        && entry.get("submission") instanceof String submissionUrl
+                        && questionUrl.startsWith("http") && submissionUrl.startsWith("http")) {
+                    taskQueue.add(new GradingTask(p, questionUrl, submissionUrl));
                 }
-            } catch (Exception ex) {
-                System.err.println("Failed to parse grades for person " + p.getUid() + ": " + ex.getMessage());
             }
         }
 
-        // Now drain the queue and process every task (same logic as original)
         while (!taskQueue.isEmpty()) {
             GradingTask task = taskQueue.poll();
             try {
-                String geminiResponse = callGemini(task.questionUrl, task.submissionUrl);
-                appendToCsv(task.person, task.assignment, geminiResponse);
-            } catch (Exception ex) {
-                System.err.println("Failed to process task for person " + task.person.getUid() + ": " + ex.getMessage());
+                FrqGrade grade = grade(task.questionUrl(), task.submissionUrl());
+                appendToCsv(task.person(), task.questionUrl(), grade);
+            } catch (AiProviderFailure | IOException e) {
+                log.warn("FRQ batch item failed failureType={}", e.getClass().getSimpleName());
+                if (Thread.currentThread().isInterrupted()) return;
             }
         }
     }
 
-    private String callGemini(String questionUrl, String submissionUrl) {
-        try {
-            Client client = Client.builder().apiKey(geminiApiKey).build();
-
-            String prompt = String.format("""
+    private FrqGrade grade(String questionUrl, String submissionUrl) {
+        String prompt = String.format("""
                 Fetch the full FRQ question text, description, requirements, examples and rubric from:
                 %s
 
@@ -99,61 +77,28 @@ public class PersonService {
                 Comments: [detailed feedback, point-by-point, bugs, suggestions...]
                 """, questionUrl, submissionUrl);
 
-            GenerateContentResponse resp = client.models.generateContent("models/gemini-2.5-flash", prompt, null);
-            return resp.text().trim();
-        } catch (Exception e) {
-            return "Error: " + e.getMessage();
-        }
+        return router.generate(AiPrompt.text(prompt), null, text -> {
+            var match = RESULT.matcher(text.strip());
+            if (!match.matches()) throw new AiProviderFailure.InvalidAnswer("The AI returned an invalid FRQ score or comments.");
+            return new FrqGrade(match.group(1), match.group(2));
+        });
     }
 
-    private void appendToCsv(Person p, String assignment, String geminiResponse) {
+    private void appendToCsv(Person p, String assignment, FrqGrade grade) throws IOException {
         String path = "./volumes/grades.csv";
         String name = p.getName() != null ? p.getName() : "";
         String uid = p.getUid();
 
-        // Extract score and comments separately
-        String score = "";
-        String comments = geminiResponse;
-
-        for (String line : geminiResponse.split("\n")) {
-            if (line.startsWith("Score:")) {
-                score = line.replace("Score:", "").trim();
-            } else if (line.startsWith("Comments:")) {
-                comments = line.replace("Comments:", "").trim();
-            }
-        }
-
-        String escapedComments = comments
+        String escapedComments = grade.comments()
                 .replace("\"", "\"\"")
                 .replace("\n", " | ");
 
-        String row = String.format("%s,%s,%s,%s,\"%s\"\n", name, uid, assignment, score, escapedComments);
+        String row = String.format("%s,%s,%s,%s,\"%s\"\n", name, uid, assignment, grade.score(), escapedComments);
 
-        try {
-            java.nio.file.Path csvPath = Paths.get(path);
-            if (!Files.exists(csvPath)) {
-                Files.writeString(csvPath, "Name,UID,Assignment,Score,Comments\n");
-            }
-            Files.writeString(csvPath, row, StandardOpenOption.APPEND);
-        } catch (IOException e) {
-            System.err.println("CSV append failed: " + e.getMessage());
+        java.nio.file.Path csvPath = Paths.get(path);
+        if (!Files.exists(csvPath)) {
+            Files.writeString(csvPath, "Name,UID,Assignment,Score,Comments\n");
         }
+        Files.writeString(csvPath, row, StandardOpenOption.APPEND);
     }
-
-    // Tiny helper class so the queue can hold everything we need for each task
-    private static class GradingTask {
-        final Person person;
-        final String questionUrl;
-        final String submissionUrl;
-        final String assignment;
-
-        GradingTask(Person person, String questionUrl, String submissionUrl, String assignment) {
-            this.person = person;
-            this.questionUrl = questionUrl;
-            this.submissionUrl = submissionUrl;
-            this.assignment = assignment;
-        }
-    }
-
-    // ... keep any existing methods ...
 }

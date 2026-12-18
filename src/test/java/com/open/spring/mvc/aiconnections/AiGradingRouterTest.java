@@ -6,133 +6,152 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.time.Clock;
 import java.util.Base64;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.open.spring.mvc.person.Person;
-import com.open.spring.mvc.groups.Groups;
+import com.open.spring.mvc.person.PersonJpaRepository;
+import com.open.spring.mvc.person.PersonService;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class AiGradingRouterTest {
+    private static final AiPrompt GRADE = AiPrompt.grading("prompt", 0);
     private AiConnectionService connections;
     private AiProviderClient client;
+    private AiHouseModelClient school;
     private AiGradingRouter router;
-    private Person author;
+    private Person requester;
     @BeforeEach void setup() {
         connections = mock(AiConnectionService.class); client = mock(AiProviderClient.class);
-        author = mock(Person.class); when(author.getId()).thenReturn(42L);
+        requester = mock(Person.class); when(requester.getId()).thenReturn(42L);
+        school = mock(AiHouseModelClient.class);
+        when(school.isAvailable()).thenReturn(true);
         when(client.isConfigured(any())).thenReturn(true);
         when(connections.credential(42, AiProvider.gemini)).thenReturn(Optional.of("personal-gemini"));
         when(connections.credential(42, AiProvider.groq)).thenReturn(Optional.of("personal-groq"));
-        router = new AiGradingRouter(connections, client, "system-gemini", "system-groq");
+        router = new AiGradingRouter(connections, client, school, "system-gemini", "system-groq");
     }
     @Test void personalGeminiSucceedsWithoutCallingOtherProviders() {
-        when(client.generate(AiProvider.gemini, "personal-gemini", "prompt", 0)).thenReturn("result");
-        assertEquals("result", router.generate("prompt", author));
-        verify(client, never()).generate(eq(AiProvider.groq), any(), any(), eq(0));
+        when(client.generate(AiProvider.gemini, "personal-gemini", GRADE)).thenReturn("result");
+        assertEquals("result", router.generate(GRADE, requester));
+        verify(client, never()).generate(eq(AiProvider.groq), any(), any());
         verify(connections, never()).credential(42, AiProvider.groq);
+        verifyNoInteractions(school);
     }
-    @Test void operationalFailuresFollowExactFourCredentialOrder() {
-        when(client.generate(any(), any(), any(), eq(0))).thenThrow(new AiProviderFailure(true, "Unavailable"));
-        doReturn("result").when(client).generate(AiProvider.groq, "system-groq", "prompt", 0);
-        assertEquals("result", router.generate("prompt", author));
-        var order = inOrder(client);
-        order.verify(client).generate(AiProvider.gemini, "personal-gemini", "prompt", 0);
-        order.verify(client).generate(AiProvider.groq, "personal-groq", "prompt", 0);
-        order.verify(client).generate(AiProvider.gemini, "system-gemini", "prompt", 0);
-        order.verify(client).generate(AiProvider.groq, "system-groq", "prompt", 0);
+    @Test void liveRequestsTryPersonalThenHouseThenSystem() {
+        when(school.generate(any(), eq(true), any())).thenThrow(new AiProviderFailure(true, "bad key", 401));
+        when(client.generate(any(), any(), any())).thenThrow(new AiProviderFailure(true, "quota", 402));
+        doReturn("result").when(client).generate(eq(AiProvider.groq), eq("system-groq"), any());
+        for (AiPrompt prompt : List.of(GRADE, AiPrompt.rubric("rubric"), AiPrompt.json("hint"), AiPrompt.text("help"),
+                AiPrompt.chat("coach", List.of(), "question"))) {
+            assertEquals("result", router.generate(prompt, requester));
+            var order = inOrder(client, school);
+            order.verify(client).generate(AiProvider.gemini, "personal-gemini", prompt);
+            order.verify(client).generate(AiProvider.groq, "personal-groq", prompt);
+            order.verify(school).generate(eq(prompt), eq(true), any());
+            order.verify(client).generate(AiProvider.gemini, "system-gemini", prompt);
+            order.verify(client).generate(AiProvider.groq, "system-groq", prompt);
+        }
     }
     @Test void missingPersonalGeminiUsesPersonalGroqBeforeSystemGemini() {
         when(connections.credential(42, AiProvider.gemini)).thenReturn(Optional.empty());
-        when(client.generate(AiProvider.groq, "personal-groq", "prompt", 0)).thenReturn("result");
-        assertEquals("result", router.generate("prompt", author));
-        verify(client, never()).generate(eq(AiProvider.gemini), any(), any(), eq(0));
+        when(client.generate(AiProvider.groq, "personal-groq", GRADE)).thenReturn("result");
+        assertEquals("result", router.generate(GRADE, requester));
+        verify(client, never()).generate(eq(AiProvider.gemini), any(), any());
+        verifyNoInteractions(school);
     }
-    @Test void refusalsAndInvalidOutputDoNotTriggerFallback() {
-        when(client.generate(AiProvider.gemini, "personal-gemini", "prompt", 0))
+    @Test void refusalDoesNotSwitchToAnotherProvider() {
+        when(client.generate(AiProvider.gemini, "personal-gemini", GRADE))
             .thenThrow(new AiProviderFailure(false, "Declined"));
-        assertFalse(assertThrows(AiProviderFailure.class, () -> router.generate("prompt", author)).isOperational());
-        verify(client, never()).generate(eq(AiProvider.groq), any(), any(), eq(0));
+        assertFalse(assertThrows(AiProviderFailure.class, () -> router.generate(GRADE, requester)).isOperational());
+        verify(client, never()).generate(eq(AiProvider.groq), any(), any());
+        verifyNoInteractions(school);
     }
-    @Test void groupsUseSystemKeysOnly() {
-        when(client.generate(AiProvider.gemini, "system-gemini", "prompt", 0)).thenReturn("result");
-        assertEquals("result", router.generate("prompt", mock(Groups.class)));
+    @Test void systemGradingAndRubricsNeverLookUpPersonalKeysEvenWithARequesterAvailable() {
+        when(connections.currentRequester()).thenReturn(requester);
+        when(school.generate(any(), eq(false), any())).thenThrow(new AiProviderFailure(true, "down"));
+        when(client.generate(eq(AiProvider.gemini), eq("system-gemini"), any())).thenThrow(new AiProviderFailure(true, "quota"));
+        when(client.generate(eq(AiProvider.groq), eq("system-groq"), any())).thenReturn("result");
+        for (AiPrompt prompt : List.of(AiPrompt.grading("prompt", 7), AiPrompt.rubric("rubric"), AiPrompt.text("batch"))) {
+            assertEquals("result", router.generate(prompt, null));
+            var order = inOrder(school, client);
+            order.verify(school).generate(eq(prompt), eq(false), any());
+            order.verify(client).generate(AiProvider.gemini, "system-gemini", prompt);
+            order.verify(client).generate(AiProvider.groq, "system-groq", prompt);
+        }
+        verifyNoInteractions(connections);
+    }
+    @Test void aManuallyStartedFrqBatchNeverSpendsPersonalQuotaOrExportsAFailedGrade() {
+        when(connections.currentRequester()).thenReturn(requester);
+        var people = mock(PersonJpaRepository.class);
+        when(people.findAll()).thenReturn(List.of(requester));
+        when(requester.getGradesJson()).thenReturn(List.of(Map.of(
+                "assignment", "https://example.test/question", "submission", "https://example.test/work")));
+        when(school.generate(any(), eq(false), any())).thenThrow(new AiProviderFailure(true, "down"));
+        when(client.generate(any(), any(), any())).thenThrow(new AiProviderFailure(true, "quota"));
+
+        new PersonService(people, router).gradeAllPending();
+
+        var order = inOrder(school, client);
+        order.verify(school).generate(any(), eq(false), any());
+        order.verify(client).generate(eq(AiProvider.gemini), eq("system-gemini"), any());
+        order.verify(client).generate(eq(AiProvider.groq), eq("system-groq"), any());
         verifyNoInteractions(connections);
     }
     @Test void identicalPersonalAndSystemKeysAreAttemptedOnlyOnce() {
         router = new AiGradingRouter(connections, client, "personal-gemini", "personal-groq");
-        when(client.generate(any(), any(), any(), eq(0))).thenThrow(new AiProviderFailure(true, "Unavailable"));
-        assertThrows(AiProviderFailure.class, () -> router.generate("prompt", author));
-        verify(client, times(1)).generate(AiProvider.gemini, "personal-gemini", "prompt", 0);
-        verify(client, times(1)).generate(AiProvider.groq, "personal-groq", "prompt", 0);
-    }
-    @Test void forPersonTriesOwnKeysThenHouseThenSchool() {
-        var houseClient = mock(AiHouseModelClient.class);
-        when(houseClient.generate("prompt")).thenThrow(new AiProviderFailure(true, "down"));
-        when(client.generate(any(), any(), eq("prompt"), eq(0))).thenThrow(new AiProviderFailure(true, "quota"));
-        doReturn("result").when(client).generate(AiProvider.groq, "system-groq", "prompt", 0);
-        var helper = new AiGradingRouter(connections, client, houseClient, "system-gemini", "system-groq");
-        assertEquals("result", helper.generateForPerson("prompt", author));
-        var order = inOrder(houseClient, client);
-        order.verify(client).generate(AiProvider.gemini, "personal-gemini", "prompt", 0);
-        order.verify(client).generate(AiProvider.groq, "personal-groq", "prompt", 0);
-        order.verify(houseClient).generate("prompt");
-        order.verify(client).generate(AiProvider.gemini, "system-gemini", "prompt", 0);
-        order.verify(client).generate(AiProvider.groq, "system-groq", "prompt", 0);
+        when(client.generate(any(), any(), any())).thenThrow(new AiProviderFailure(true, "Unavailable"));
+        assertThrows(AiProviderFailure.class, () -> router.generate(GRADE, requester));
+        verify(client).generate(AiProvider.gemini, "personal-gemini", GRADE);
+        verify(client).generate(AiProvider.groq, "personal-groq", GRADE);
     }
     @Test void forPersonUsesTheHouseBeforeTheSchoolWhenThePersonHasNoKey() {
         when(connections.credential(anyLong(), any())).thenReturn(Optional.empty());
-        var houseClient = mock(AiHouseModelClient.class);
-        when(houseClient.generate("prompt")).thenReturn(new AiHouseModelClient.Reply("qwen", "{\"hint\":\"h\"}"));
-        var helper = new AiGradingRouter(connections, client, houseClient, "system-gemini", "system-groq");
-        assertEquals("{\"hint\":\"h\"}", helper.generateForPerson("prompt", author));
-        verify(client, never()).generate(any(), any(), any(), anyInt());
+        when(school.generate(eq(GRADE), eq(true), any())).thenReturn("answer");
+        assertEquals("answer", router.generate(GRADE, requester));
+        verify(client, never()).generate(any(), any(), any());
     }
     @Test void forPersonStopsWhenTheHouseRefuses() {
         when(connections.credential(anyLong(), any())).thenReturn(Optional.empty());
-        var houseClient = mock(AiHouseModelClient.class);
-        when(houseClient.generate("prompt")).thenThrow(new AiProviderFailure(false, "refused"));
-        var helper = new AiGradingRouter(connections, client, houseClient, "system-gemini", "system-groq");
-        assertFalse(assertThrows(AiProviderFailure.class, () -> helper.generateForPerson("prompt", author)).isOperational());
-        verify(client, never()).generate(any(), any(), any(), anyInt());
+        when(school.generate(eq(GRADE), eq(true), any())).thenThrow(new AiProviderFailure(false, "refused"));
+        assertFalse(assertThrows(AiProviderFailure.class, () -> router.generate(GRADE, requester)).isOperational());
+        verify(client, never()).generate(any(), any(), any());
     }
     @Test void noPersonalStorageStillAllowsExistingSystemGrading() {
         when(connections.credential(anyLong(), any())).thenReturn(Optional.empty());
-        when(client.generate(AiProvider.gemini, "system-gemini", "prompt", 0)).thenReturn("result");
-        assertEquals("result", router.generate("prompt", author));
+        when(school.isAvailable()).thenReturn(false);
+        when(client.generate(AiProvider.gemini, "system-gemini", GRADE)).thenReturn("result");
+        assertEquals("result", router.generate(GRADE, requester));
     }
     @Test void noKeysFailsWithSanitizedSavedSubmissionMessage() {
         when(connections.credential(anyLong(), any())).thenReturn(Optional.empty());
         router = new AiGradingRouter(connections, client, "", "");
-        assertTrue(assertThrows(AiProviderFailure.class, () -> router.generate("prompt", author))
+        assertTrue(assertThrows(AiProviderFailure.class, () -> router.generate(GRADE, requester))
             .getMessage().contains("remains saved"));
-        verify(client, never()).generate(any(), any(), any(), eq(0));
+        verify(client, never()).generate(any(), any(), any());
     }
     @Test void overflowingResultSkipsBothGroqCredentialsAndRetainsFallbackOrder() {
-        when(client.generate(eq(AiProvider.gemini), any(), any(), eq(18)))
+        AiPrompt large = AiPrompt.grading("prompt", 18);
+        when(school.generate(eq(large), eq(true), any())).thenThrow(new AiProviderFailure(true, "too complex"));
+        when(client.generate(eq(AiProvider.gemini), any(), eq(large)))
             .thenThrow(new AiProviderFailure(true, "Unavailable"));
-        assertThrows(AiProviderFailure.class, () -> router.generate("prompt", author, 18));
-        verify(client, never()).generate(eq(AiProvider.groq), any(), any(), anyInt());
-        var order = inOrder(client);
-        order.verify(client).generate(AiProvider.gemini, "personal-gemini", "prompt", 18);
-        order.verify(client).generate(AiProvider.gemini, "system-gemini", "prompt", 18);
-    }
-    @Test void truncatedPersonalGroqContinuesToSystemGeminiWithoutRetry() {
-        when(client.generate(any(), any(), any(), eq(7))).thenThrow(new AiProviderFailure(true, "Incomplete"));
-        doReturn("result").when(client).generate(AiProvider.gemini, "system-gemini", "prompt", 7);
-        assertEquals("result", router.generate("prompt", author, 7));
-        var order = inOrder(client);
-        order.verify(client).generate(AiProvider.gemini, "personal-gemini", "prompt", 7);
-        order.verify(client).generate(AiProvider.groq, "personal-groq", "prompt", 7);
-        order.verify(client).generate(AiProvider.gemini, "system-gemini", "prompt", 7);
-        verify(client, times(3)).generate(any(), any(), any(), eq(7));
+        assertThrows(AiProviderFailure.class, () -> router.generate(large, requester));
+        verify(client, never()).generate(eq(AiProvider.groq), any(), any());
+        var order = inOrder(client, school);
+        order.verify(client).generate(AiProvider.gemini, "personal-gemini", large);
+        order.verify(school).generate(eq(large), eq(true), any());
+        order.verify(client).generate(AiProvider.gemini, "system-gemini", large);
     }
 
     /** Night grading: the self-hosted model path, its client, and its settings. */
@@ -175,48 +194,18 @@ class AiGradingRouterTest {
                 + "},\"finish_reason\":\"stop\"}]}";
         }
 
-        @Test void overnightFallsBackThroughAllFourKeysWithAuthorAndHackBudget() {
-            var houseClient = mock(AiHouseModelClient.class);
-            when(houseClient.generate("prompt")).thenThrow(new AiProviderFailure(true, "down"));
-            when(client.generate(any(), any(), eq("prompt"), eq(7)))
-                .thenThrow(new AiProviderFailure(true, "quota"));
-            doReturn("result").when(client).generate(AiProvider.groq, "system-groq", "prompt", 7);
-            var overnight = new AiGradingRouter(connections, client, houseClient, "system-gemini", "system-groq");
-            assertEquals("result", overnight.generateOvernight("prompt", author, 7));
-            var order = inOrder(houseClient, client);
-            order.verify(houseClient).generate("prompt");
-            order.verify(client).generate(AiProvider.gemini, "personal-gemini", "prompt", 7);
-            order.verify(client).generate(AiProvider.groq, "personal-groq", "prompt", 7);
-            order.verify(client).generate(AiProvider.gemini, "system-gemini", "prompt", 7);
-            order.verify(client).generate(AiProvider.groq, "system-groq", "prompt", 7);
-        }
-        @Test void overnightRefusalDoesNotCallCloud() {
-            var houseClient = mock(AiHouseModelClient.class);
-            when(houseClient.generate("prompt")).thenThrow(new AiProviderFailure(false, "refused"));
-            var overnight = new AiGradingRouter(connections, client, houseClient, "system-gemini", "system-groq");
-            assertThrows(AiProviderFailure.class, () -> overnight.generateOvernight("prompt", author, 2));
-            verifyNoInteractions(client, connections);
-        }
-        @Test void overnightReturnsTheHouseAnswerAndDaytimeNeverAsksTheHouse() {
-            var houseClient = mock(AiHouseModelClient.class);
-            when(houseClient.generate("prompt")).thenReturn(new AiHouseModelClient.Reply("qwen", "{\"score\":1}"));
-            when(client.generate(AiProvider.gemini, "personal-gemini", "prompt", 0)).thenReturn("cloud");
-            var both = new AiGradingRouter(connections, client, houseClient, "system-gemini", "system-groq");
-            assertEquals("{\"score\":1}", both.generateOvernight("prompt"));
-            assertEquals("cloud", both.generate("prompt", author));
-            verify(houseClient, times(1)).generate(any());
-        }
-        @Test void backgroundWorkAsksTheHouseFirstThenFallsBackLikeOvernightGrading() {
-            // Similarity scans use this entry: the house model, then the person's keys, then the school's.
-            var houseClient = mock(AiHouseModelClient.class);
-            when(houseClient.generate("prompt")).thenReturn(new AiHouseModelClient.Reply("qwen", "house"));
-            var background = new AiGradingRouter(connections, client, houseClient, "system-gemini", "system-groq");
-            assertEquals("house", background.generateInBackground("prompt", author));
-            verifyNoInteractions(client);
-
-            when(houseClient.generate("prompt")).thenThrow(new AiProviderFailure(true, "down"));
-            when(client.generate(AiProvider.gemini, "personal-gemini", "prompt", 0)).thenReturn("cloud");
-            assertEquals("cloud", background.generateInBackground("prompt", author));
+        @Test void interactiveTimeoutIsBoundedButTheBacklogKeepsTheConfiguredTimeout() throws Exception {
+            configure();
+            when(response.body()).thenReturn(chat("answer"));
+            when(connections.credential(anyLong(), any())).thenReturn(Optional.empty());
+            var both = new AiGradingRouter(connections, client, house, "system-gemini", "system-groq");
+            assertEquals("answer", both.generate(GRADE, requester));
+            assertEquals("answer", both.generate(GRADE, null));
+            var requests = ArgumentCaptor.forClass(HttpRequest.class);
+            verify(http, times(2)).send(requests.capture(), any());
+            assertTrue(requests.getAllValues().getFirst().timeout().orElseThrow().toMillis() <= 15_000);
+            assertEquals(600, requests.getAllValues().getLast().timeout().orElseThrow().toSeconds());
+            verify(client, never()).generate(any(), any(), any());
         }
         @Test void presetsOfferOcsIntelligence() {
             var preset = AiHouseSettingsRepository.Preset.parse("ocs_intelligence");
@@ -226,8 +215,9 @@ class AiGradingRouterTest {
             assertEquals(AiHouseSettingsRepository.Preset.OCS_INTELLIGENCE, settings.current().preset());
         }
         @Test void routerWithoutHouseClientUsesSystemGemini() {
-            when(client.generate(AiProvider.gemini, "system-gemini", "prompt", 0)).thenReturn("cloud");
-            assertEquals("cloud", router.generateOvernight("prompt"));
+            var system = new AiGradingRouter(connections, client, "system-gemini", "system-groq");
+            when(client.generate(AiProvider.gemini, "system-gemini", GRADE)).thenReturn("cloud");
+            assertEquals("cloud", system.generate(GRADE, null));
         }
         @Test void notConfiguredByDefaultSoNothingIsCalled() throws Exception {
             assertFalse(house.isConfigured());
@@ -249,6 +239,16 @@ class AiGradingRouterTest {
             assertFalse(assertThrows(AiProviderFailure.class, () -> house.generate("prompt")).isOperational());
             verify(http, times(1)).send(any(), any());
         }
+        @ParameterizedTest @ValueSource(ints = {400, 403, 422})
+        void housePolicyErrorNeverFallsThroughToBackupOrCloud(int status) throws Exception {
+            configure();
+            when(response.statusCode()).thenReturn(status);
+            when(response.body()).thenReturn("{\"error\":{\"code\":\"content_policy_violation\"}}");
+            var overnight = new AiGradingRouter(connections, client, house, "system-gemini", "system-groq");
+            assertFalse(assertThrows(AiProviderFailure.class, () -> overnight.generate(GRADE, null)).isOperational());
+            verify(http, times(1)).send(any(), any());
+            verifyNoInteractions(client, connections);
+        }
         @Test void sendsOneUserMessageWithJsonModeAndStripsThinking() throws Exception {
             configure();
             when(response.body()).thenReturn(chat("<think>maybe {\"score\": 0}</think>\n{\"score\": 0.9}"));
@@ -264,7 +264,7 @@ class AiGradingRouterTest {
         @Test void plainTextRequestsDoNotAskForJson() throws Exception {
             configure();
             when(response.body()).thenReturn(chat("Score 0.9 - Strong"));
-            house.generate("write a rubric", false);
+            house.generate(AiPrompt.rubric("write a rubric"), false, AiHouseModelClient.Reply::text);
             var captor = ArgumentCaptor.forClass(HttpRequest.class);
             verify(http).send(captor.capture(), any());
             var published = new java.util.concurrent.atomic.AtomicReference<String>();
@@ -281,7 +281,7 @@ class AiGradingRouterTest {
         @Test void unsupportedJsonModeIsRetriedWithoutIt() throws Exception {
             configure();
             when(response.statusCode()).thenReturn(400, 200);
-            when(response.body()).thenReturn(chat("{\"score\":1}")); // An error body is never read.
+            when(response.body()).thenReturn("{\"error\":{\"message\":\"response_format not supported\"}}", chat("{\"score\":1}"));
             assertEquals("{\"score\":1}", house.generate("prompt").text());
             verify(http, times(2)).send(any(), any());
         }
@@ -290,6 +290,55 @@ class AiGradingRouterTest {
             when(response.statusCode()).thenReturn(500, 200);
             when(response.body()).thenReturn(chat("{\"score\":1}"));
             assertEquals("gemma4:27b", house.generate("prompt").model());
+        }
+        @Test void invalidPrimaryAnswerTriesTheConfiguredHouseBackupBeforeSchoolKeys() throws Exception {
+            configure();
+            when(response.body()).thenReturn(chat("{\"unrelated\":true}"), chat("{\"hint\":\"Look at line 3\"}"));
+            var both = new AiGradingRouter(connections, client, house, "system-gemini", "system-groq");
+            var mapper = new ObjectMapper();
+            String hint = both.generate(AiPrompt.json("hint"), null, text -> {
+                String result = AiAnswer.jsonObject(mapper, text).path("hint").asText();
+                if (result.isBlank()) throw new AiProviderFailure.InvalidAnswer("Missing hint");
+                return result;
+            });
+            assertEquals("Look at line 3", hint);
+            verify(http, times(2)).send(any(), any());
+            verifyNoInteractions(connections, client);
+        }
+        @ParameterizedTest @ValueSource(strings = {"  ", "<think>analysis only</think>", "<think>unfinished"})
+        void aHouseReplyWithoutAnAnswerFallsThroughEvenForPlainText(String reply) throws Exception {
+            configure();
+            when(response.body()).thenReturn(chat(reply), chat("Final answer"));
+            var system = new AiGradingRouter(connections, client, house, "system-gemini", "system-groq");
+            assertEquals("Final answer", system.generate(AiPrompt.text("help"), null));
+            verify(http, times(2)).send(any(), any());
+            verifyNoInteractions(connections, client);
+        }
+        @Test void billingFailureOnTheHousePrimaryTriesItsBackup() throws Exception {
+            configure();
+            when(response.statusCode()).thenReturn(402, 200);
+            when(response.body()).thenReturn(chat("answer"));
+            assertEquals("gemma4:27b", house.generate("prompt").model());
+            verify(http, times(2)).send(any(), any());
+        }
+        @Test void houseContextOverflowAdvancesToTheSchoolInsteadOfResendingTheSameInput() throws Exception {
+            settings.save(changes("OCS_INTELLIGENCE", "https://gpu.test/v1", "small", "", null, false), "admin");
+            when(response.statusCode()).thenReturn(400);
+            when(response.body()).thenReturn("{\"error\":{\"code\":\"context_length_exceeded\"}}");
+            when(client.generate(AiProvider.gemini, "system-gemini", GRADE)).thenReturn("answer");
+            var system = new AiGradingRouter(connections, client, house, "system-gemini", "system-groq");
+
+            assertEquals("answer", system.generate(GRADE, null));
+            verify(http, times(1)).send(any(), any());
+            verifyNoInteractions(connections);
+        }
+        @Test void invalidHouseServerSettingStillAllowsAnOvernightRubricFromTheSchool() {
+            var invalid = new AiHouseModelClient(settings("bad URL", "qwen", ""), new ObjectMapper(), http);
+            var overnight = new AiGradingRouter(connections, client, invalid, "system-gemini", "");
+            when(client.generate(AiProvider.gemini, "system-gemini", AiPrompt.rubric("prompt"))).thenReturn("rubric");
+
+            assertEquals("rubric", overnight.generate(AiPrompt.rubric("prompt"), null));
+            verifyNoInteractions(http, connections);
         }
         @Test void timeoutIsOperationalAndTriesTheBackup() throws Exception {
             configure();

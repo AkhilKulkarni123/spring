@@ -48,6 +48,15 @@ class AiProviderConfigurationTest {
         assertTrue(client(environment).isConfigured(AiProvider.gemini));
     }
 
+    @Test void aBrokenEndpointOnlyDisablesThatProvider() throws IOException {
+        var brokenGroq = client(environment(Map.of("GROQ_SERVER", "bad URL")));
+        assertFalse(brokenGroq.isConfigured(AiProvider.groq));
+        assertTrue(brokenGroq.isConfigured(AiProvider.gemini));
+        var brokenGemini = client(environment(Map.of("GEMINI_API_URL", "bad URL")));
+        assertFalse(brokenGemini.isConfigured(AiProvider.gemini));
+        assertTrue(brokenGemini.isConfigured(AiProvider.groq));
+    }
+
     @Test void uppercaseDeploymentSettingsEnablePersonalStorageAndConfigureBothGroqEndpoints() throws IOException {
         String encryptionKey = Base64.getEncoder().encodeToString(new byte[32]);
         var environment = environment(Map.of(

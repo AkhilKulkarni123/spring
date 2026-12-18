@@ -11,7 +11,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.open.spring.mvc.S3uploads.FileHandler;
-import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 
 class AssignmentGistRevisionTest {
     private static final String ID = "abc123def456";
@@ -25,9 +25,9 @@ class AssignmentGistRevisionTest {
         when(reply.statusCode()).thenReturn(missing ? 404 : 200);
         when(reply.body()).thenReturn("{\"files\":{\"answer.java\":{\"content\":\"Submitted revision\"}}}");
         when(http.send(any(HttpRequest.class),any(HttpResponse.BodyHandler.class))).thenReturn(reply);
-        var router = mock(AiGradingRouter.class);
-        when(router.generate(anyString(),isNull(),eq(0))).thenReturn(SixBandGradingFixtures.completeAssignment());
-        var grader = new AssignmentAiGradingService(new ObjectMapper(),mock(FileHandler.class),router,"https://api.test","","");
+        var provider = new AiTestProvider();
+        provider.reply(SixBandGradingFixtures.completeAssignment());
+        var grader = new AssignmentAiGradingService(new ObjectMapper(),mock(FileHandler.class),provider.router,"https://api.test","","");
         ReflectionTestUtils.setField(grader,"httpClient",http);
         var work = new AssignmentSubmission(); work.setAssignment(new Assignment());
         work.setContent(Map.of("type","code","url","https://gist.github.com/student/"+ID+"/"+REVISION));
@@ -35,7 +35,7 @@ class AssignmentGistRevisionTest {
         var request = ArgumentCaptor.forClass(HttpRequest.class);
         verify(http,times(1)).send(request.capture(),any());
         assertEquals("/gists/"+ID+"/"+REVISION,request.getValue().uri().getPath());
-        if(missing) verifyNoInteractions(router);
-        else verify(router).generate(contains("Submitted revision"),isNull(),eq(0));
+        if(missing) verifyNoInteractions(provider.client);
+        else assertTrue(provider.prompt().text().contains("Submitted revision"));
     }
 }

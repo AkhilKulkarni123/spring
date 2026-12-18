@@ -16,6 +16,12 @@ import java.util.List;
 import java.util.Optional;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.open.spring.mvc.aiconnections.AiConnectionService;
+import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiHouseModelClient;
+import com.open.spring.mvc.aiconnections.AiProvider;
+import com.open.spring.mvc.aiconnections.AiProviderClient;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.open.spring.mvc.toolchain.ToolchainReviewService.EvidenceRecord;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
@@ -24,6 +30,8 @@ import org.junit.jupiter.api.Test;
 
 class ToolchainReviewServiceTest {
     private final ToolchainReportService reportService = mock(ToolchainReportService.class);
+    private final AiConnectionService teacher = AiTestProvider.signedIn(19);
+    private AiHouseModelClient house;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private HttpServer server;
     private String geminiResponse;
@@ -119,9 +127,19 @@ class ToolchainReviewServiceTest {
     }
 
     @Test
-    void reviewRetriesWhenGeminiIsBusyAndSkipsThoughtParts() {
+    void incompleteHouseReviewFallsThroughToGeminiAndSkipsThoughtParts() {
         when(reportService.findReport("toby")).thenReturn(Optional.of(report("PASS", 17, 0, 0)));
-        failuresBeforeSuccess.add(503);
+        server.createContext("/chat/completions", exchange -> {
+            try (exchange) {
+                requestCount++;
+                byte[] body = """
+                        {"choices":[{"message":{"content":"{\\"status\\":\\"COMPLETE\\"}"}}]}
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        house = AiTestProvider.house("http://127.0.0.1:" + server.getAddress().getPort());
         geminiResponse = """
                 {"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking..."},{"text":"{\\"status\\":\\"COMPLETE\\",\\"summary\\":\\"All checks pass.\\",\\"missingItems\\":[],\\"warnings\\":[]}"}]}}]}
                 """;
@@ -129,17 +147,18 @@ class ToolchainReviewServiceTest {
         EvidenceRecord result = reviewService().review("toby");
 
         assertEquals("COMPLETE", result.status());
+        verify(teacher).credential(19L, AiProvider.gemini);
         assertEquals(2, requestCount);
     }
 
     @Test
-    void reviewExplainsWhyGeminiFailedInsteadOfAGenericError() {
+    void rejectedKeyWithoutAnotherProviderGivesASafeError() {
         when(reportService.findReport("toby")).thenReturn(Optional.of(report("PASS", 17, 0, 0)));
         failuresBeforeSuccess.add(403);
 
         IllegalStateException error = assertThrows(IllegalStateException.class, () -> reviewService().review("toby"));
 
-        assertTrue(error.getMessage().contains("refused the API key"));
+        assertTrue(error.getMessage().contains("No configured AI provider"));
         assertEquals(1, requestCount); // a rejected key is not worth retrying
     }
 
@@ -187,7 +206,9 @@ class ToolchainReviewServiceTest {
 
     private ToolchainReviewService reviewService() {
         String apiUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/generate";
-        return new ToolchainReviewService(reportService, objectMapper, "test-key", apiUrl);
+        var client = new AiProviderClient(objectMapper, apiUrl, "", apiUrl);
+        var router = new AiGradingRouter(teacher, client, house, "test-key", "");
+        return new ToolchainReviewService(reportService, objectMapper, router);
     }
 
     private ToolchainReportEntity report(String overall, int passed, int warned, int failed) {

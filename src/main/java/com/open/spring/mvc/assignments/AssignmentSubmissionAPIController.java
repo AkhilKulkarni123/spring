@@ -406,7 +406,7 @@ public class AssignmentSubmissionAPIController {
 
         GradingResult revision = gradingService.revise(submission, updatedContent, currentUser);
         if (revision.outcome() == GradingOutcome.REVISION_CREATED) {
-            aiGrader.autoGrade(submission);
+            aiGrader.autoGrade(submission, currentUser);
         } else if (revision.outcome() != GradingOutcome.CONTENT_UNCHANGED) {
             return GradingResponse.from(revision);
         }
@@ -530,7 +530,7 @@ public class AssignmentSubmissionAPIController {
         }
         GradingResult result = gradingService.revise(current, new HashMap<>(content), currentUser);
         if (result.outcome() == GradingOutcome.REVISION_CREATED) {
-            aiGrader.autoGrade(current);
+            aiGrader.autoGrade(current, currentUser);
         }
         return GradingResponse.from(result);
     }
@@ -587,13 +587,13 @@ public class AssignmentSubmissionAPIController {
      */
     @PostMapping("/fix-out-of-range-grades")
     public ResponseEntity<?> fixOutOfRangeGrades(@AuthenticationPrincipal UserDetails userDetails) {
-        ResponseEntity<?> denied = requireTeacherOrAdmin(userDetails);
+        ResponseEntity<?> denied = requireTeacherOrAdmin(getAuthenticatedPerson(userDetails));
         return denied != null ? denied : ResponseEntity.ok(aiRegradeService.startFixOutOfRangeGrades());
     }
 
     @GetMapping("/fix-out-of-range-grades")
     public ResponseEntity<?> fixOutOfRangeGradesStatus(@AuthenticationPrincipal UserDetails userDetails) {
-        ResponseEntity<?> denied = requireTeacherOrAdmin(userDetails);
+        ResponseEntity<?> denied = requireTeacherOrAdmin(getAuthenticatedPerson(userDetails));
         return denied != null ? denied : ResponseEntity.ok(aiRegradeService.getFixStatus());
     }
 
@@ -628,11 +628,12 @@ public class AssignmentSubmissionAPIController {
     @PostMapping("/ai-queue/{submissionId}/grade-now")
     public ResponseEntity<?> gradeQueuedNow(@PathVariable Long submissionId,
             @AuthenticationPrincipal UserDetails userDetails) {
-        ResponseEntity<?> denied = requireTeacherOrAdmin(userDetails);
+        Person currentUser = getAuthenticatedPerson(userDetails);
+        ResponseEntity<?> denied = requireTeacherOrAdmin(currentUser);
         if (denied != null) {
             return denied;
         }
-        AssignmentAiRegradeService.GradeNowResult result = aiRegradeService.gradeNow(submissionId);
+        AssignmentAiRegradeService.GradeNowResult result = aiRegradeService.gradeNow(submissionId, currentUser);
         HttpStatus status = switch (result.status()) {
             case "graded" -> HttpStatus.OK;
             case "busy", "not_queued" -> HttpStatus.CONFLICT;
@@ -644,7 +645,7 @@ public class AssignmentSubmissionAPIController {
     /** Start a full AI queue run now instead of waiting for the timer (teacher/admin). */
     @PostMapping("/ai-queue/run-now")
     public ResponseEntity<?> runAiQueueNow(@AuthenticationPrincipal UserDetails userDetails) {
-        ResponseEntity<?> denied = requireTeacherOrAdmin(userDetails);
+        ResponseEntity<?> denied = requireTeacherOrAdmin(getAuthenticatedPerson(userDetails));
         if (denied != null) {
             return denied;
         }
@@ -658,8 +659,7 @@ public class AssignmentSubmissionAPIController {
     }
 
     /** Null when allowed; otherwise the 401/403 response. AI grading calls a metered API. */
-    private ResponseEntity<?> requireTeacherOrAdmin(UserDetails userDetails) {
-        Person currentUser = getAuthenticatedPerson(userDetails);
+    private ResponseEntity<?> requireTeacherOrAdmin(Person currentUser) {
         if (currentUser == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("error", "Authentication required"));
         }
@@ -689,7 +689,7 @@ public class AssignmentSubmissionAPIController {
             return GradingResponse.from(GradingResult.notPermitted());
         }
         loadAssignment(submission);
-        return GradingResponse.from(aiGrader.grade(submission));
+        return GradingResponse.from(aiGrader.grade(submission, currentUser));
     }
 
     /**
@@ -969,7 +969,7 @@ public class AssignmentSubmissionAPIController {
         return null;
     }
 
-    /** Payload IDs must not let another student consume the submission author's personal AI quota. */
+    /** A student can submit only as themselves or one of their groups. */
     private ResponseEntity<?> validateSubmissionAuthor(UserDetails userDetails, Submitter submitter) {
         Person currentUser = getAuthenticatedPerson(userDetails);
         if (currentUser == null) return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
@@ -1002,7 +1002,7 @@ public class AssignmentSubmissionAPIController {
         AssignmentSubmissionHistoryService.SubmitResult saved = historyService.submit(submission, submittedBy);
         GradingOutcome outcome = saved.result().outcome();
         if (outcome == GradingOutcome.REVISION_CREATED) {
-            aiGrader.autoGrade(saved.submission());
+            aiGrader.autoGrade(saved.submission(), submittedBy);
         } else if (outcome != GradingOutcome.CONTENT_UNCHANGED) {
             return GradingResponse.from(saved.result()); // e.g. the assignment is closed
         }

@@ -3,8 +3,6 @@ package com.open.spring.mvc.Make_debugger;
 import java.util.HashMap;
 import java.util.Map;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -17,13 +15,11 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api")
 public class MakeDebuggerController {
 
-    private static final Logger logger = LoggerFactory.getLogger(MakeDebuggerController.class);
-
     @Autowired
     private make_debug makeDebugService;
 
     /**
-     * Analyzes Jekyll build logs using Gemini AI
+     * Analyzes Jekyll build logs using AI
      * @param requestBody JSON containing "log" field with the log content
      * @return ResponseEntity with analysis result
      */
@@ -48,7 +44,6 @@ public class MakeDebuggerController {
             return new ResponseEntity<>(response, HttpStatus.OK);
 
         } catch (Exception e) {
-            logger.error("Error analyzing log", e);
             Map<String, Object> errorResponse = new HashMap<>();
             errorResponse.put("success", false);
             errorResponse.put("message", "Analysis failed: " + e.getMessage());

@@ -9,7 +9,7 @@ import java.util.Map;
 import java.util.stream.Stream;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.open.spring.mvc.S3uploads.FileHandler;
-import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -37,7 +37,7 @@ class AssignmentOutputBudgetRoutingTest {
     @SuppressWarnings("unchecked")
     @ParameterizedTest @MethodSource("contentTypes")
     void allGradableContentPathsPassRequiredScoreCountWithoutShorteningWork(Map<String, Object> content, String githubJson) throws Exception {
-        var router = mock(AiGradingRouter.class);
+        var provider = new AiTestProvider();
         var files = mock(FileHandler.class);
         var http = mock(HttpClient.class);
         HttpResponse<String> response = mock(HttpResponse.class);
@@ -47,7 +47,7 @@ class AssignmentOutputBudgetRoutingTest {
         String uploaded = content.get("filename") != null && content.get("filename").toString().endsWith(".ipynb")
             ? new ObjectMapper().writeValueAsString(Map.of("cells", java.util.List.of(Map.of("cell_type", "code", "source", WORK)))) : WORK;
         when(files.decodeFile("student", "answer")).thenReturn(encode(uploaded));
-        var grader = new AssignmentAiGradingService(new ObjectMapper(), files, router, "https://github-api.test", "", "");
+        var grader = new AssignmentAiGradingService(new ObjectMapper(), files, provider.router, "https://github-api.test", "", "");
         ReflectionTestUtils.setField(grader, "httpClient", http);
         var assignment = assignment(1L, "test");
         assignment.setHackWeights(AssignmentRubricService.hackWeightsJson(
@@ -56,9 +56,10 @@ class AssignmentOutputBudgetRoutingTest {
         var author = student(1L, "student");
         submission.setSubmitter(author);
         submission.setContent(content);
-        when(router.generate(anyString(), same(author), eq(2))).thenReturn(SixBandGradingFixtures.twoHacks());
-        assertEquals("graded", grader.grade(submission).status());
-        verify(router).generate(contains(WORK), same(author), eq(2));
+        provider.reply(SixBandGradingFixtures.twoHacks());
+        assertEquals("graded", grader.grade(submission, author).status());
+        assertEquals(2, provider.prompt().hackCount());
+        assertTrue(provider.prompt().text().contains(WORK));
     }
     private static String encode(String text) {
         return Base64.getEncoder().encodeToString(text.getBytes(StandardCharsets.UTF_8));

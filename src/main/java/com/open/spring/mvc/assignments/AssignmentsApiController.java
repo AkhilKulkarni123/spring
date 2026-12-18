@@ -204,13 +204,13 @@ public class AssignmentsApiController {
             @RequestParam(required = false, defaultValue = "file") String assignmentType,
             @AuthenticationPrincipal UserDetails userDetails
     ) {
-        requireTeacherOrAdmin(userDetails);
+        Person requester = requireTeacherOrAdmin(userDetails);
         logger.debug("createAssignment called with name='{}' type='{}' points={} dueDate='{}' by user={}", name, type, assignmentType, points, dueDate, userDetails==null?"<anon>":userDetails.getUsername());
         Assignment newAssignment = new Assignment(name, type, description, points, dueDate, assignmentType);
         if (aiRubric != null && !aiRubric.isBlank()) {
             newAssignment.setAiRubric(aiRubric.trim());
         } else {
-            applyGeneratedRubric(newAssignment, name, description, pageContent);
+            applyGeneratedRubric(newAssignment, name, description, pageContent, requester);
         }
         newAssignment.setHackWeights(AssignmentRubricService.hackWeightsJson(pageContent));
         normalizeAssignmentSequenceForSqlite();
@@ -649,13 +649,14 @@ public class AssignmentsApiController {
      * rubric. Best-effort: any failure (no API key, bad response) leaves the assignment's
      * constructor-assigned {@link Assignment#DEFAULT_AI_RUBRIC} in place.
      */
-    private void applyGeneratedRubric(Assignment assignment, String name, String description, String pageContent) {
+    private void applyGeneratedRubric(Assignment assignment, String name, String description, String pageContent,
+            Person requester) {
         try {
             logger.info("Generating AI rubric for assignment '{}' (pageContentChars={}, descriptionPresent={})",
                 name,
                 pageContent == null ? 0 : pageContent.length(),
                 description != null && !description.isBlank());
-            String generated = rubricService.generateRubric(name, description, pageContent, assignment.getPoints());
+            String generated = rubricService.generateRubric(name, description, pageContent, assignment.getPoints(), requester);
             if (generated != null && !generated.isBlank()) {
                 assignment.setAiRubric(generated);
                 logger.info("Generated AI rubric for assignment '{}' ({} characters)", name, generated.length());
@@ -663,7 +664,7 @@ public class AssignmentsApiController {
                 logger.warn("AI rubric generation returned no rubric for assignment '{}'", name);
             }
         } catch (Exception e) {
-            logger.warn("Rubric generation failed for assignment '{}': {}", name, e.getMessage());
+            logger.warn("Rubric generation failed failureType={}", e.getClass().getSimpleName());
         }
     }
 
@@ -1043,16 +1044,16 @@ public class AssignmentsApiController {
         return value == null ? 0 : ((Number) value).longValue();
     }
 
-    /** Regenerates the assignment's AI rubric now (about 10-20s), then re-grades anything queued. */
+    /** Regenerates the assignment's AI rubric now, then re-grades anything queued. */
     @PostMapping("/{id}/ai-rubric/regenerate")
     public ResponseEntity<?> regenerateAiRubric(@PathVariable Long id, @AuthenticationPrincipal UserDetails userDetails) {
-        requireTeacherOrAdmin(userDetails);
+        Person requester = requireTeacherOrAdmin(userDetails);
         Assignment assignment = assignmentRepo.findById(id).orElse(null);
         if (assignment == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "Assignment not found"));
         }
         String generated = rubricService.generateRubric(
-                assignment.getName(), assignment.getDescription(), null, assignment.getPoints());
+                assignment.getName(), assignment.getDescription(), null, assignment.getPoints(), requester);
         if (generated == null || generated.isBlank()) {
             return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
                     .body(Map.of("error", "The AI could not generate a rubric right now. Try again in a minute."));

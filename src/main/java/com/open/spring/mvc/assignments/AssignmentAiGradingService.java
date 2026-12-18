@@ -31,7 +31,9 @@ import org.slf4j.MDC;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.open.spring.mvc.S3uploads.FileHandler;
+import com.open.spring.mvc.aiconnections.AiAnswer;
 import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiPrompt;
 import com.open.spring.mvc.aiconnections.AiProviderFailure;
 import com.open.spring.mvc.groups.Submitter;
 import com.open.spring.mvc.person.Person;
@@ -157,18 +159,18 @@ public class AssignmentAiGradingService {
         }
     }
 
+    /** Scheduled and backlog grading never looks up the submitter's credentials. */
     public GradeResult grade(AssignmentSubmission submission) throws Exception {
-        return grade(submission, false);
+        return grade(submission, null);
     }
 
-    /** {@code overnight} asks only the self-hosted model (night grading); otherwise the cloud chain. */
-    public GradeResult grade(AssignmentSubmission submission, boolean overnight) throws Exception {
+    public GradeResult grade(AssignmentSubmission submission, Person requester) throws Exception {
         String previous = MDC.get("aiSubmissionId");
         MDC.put("aiSubmissionId", String.valueOf(submission.getId()));
         long started = System.nanoTime();
-        logger.info("AI grading started submission={} overnight={}", submission.getId(), overnight);
+        logger.info("AI grading started submission={} interactive={}", submission.getId(), requester != null);
         try {
-            GradeResult result = gradeSubmission(submission, overnight);
+            GradeResult result = gradeSubmission(submission, requester);
             logger.info("AI grading result submission={} status={} grade={} defaultRubric={} elapsedMs={}",
                 submission.getId(), result.status(), result.grade(), result.usedDefaultRubric(),
                 (System.nanoTime() - started) / 1_000_000);
@@ -209,7 +211,7 @@ public class AssignmentAiGradingService {
         return SubmissionText.notGradeable("The submission has no content to grade.");
     }
 
-    private GradeResult gradeSubmission(AssignmentSubmission submission, boolean overnight) throws Exception {
+    private GradeResult gradeSubmission(AssignmentSubmission submission, Person requester) throws Exception {
         SubmissionText submissionText = resolveText(submission);
 
         if (submissionText.notGradeableReason != null) {
@@ -243,26 +245,21 @@ public class AssignmentAiGradingService {
             return GradeResult.notGradeable("The assignment has invalid component weights or identifiers.");
         }
 
-        String text;
         try {
-            text = overnight ? aiRouter.generateOvernight(prompt, submission.getSubmitter(), hacks.size())
-                    : aiRouter.generate(prompt, submission.getSubmitter(), hacks.size());
+            AiRubricAssessment assessment = aiRouter.generate(AiPrompt.grading(prompt, hacks.size()), requester, text -> {
+                try {
+                    return AiRubricAssessment.parse(AiAnswer.jsonObject(objectMapper, text), hacks);
+                } catch (AiProviderFailure.InvalidAnswer | IllegalArgumentException e) {
+                    logger.warn("AI grading rejected submission={} reason=invalid_six_band_assessment", submission.getId());
+                    throw new AiProviderFailure.InvalidAnswer("The AI returned an incomplete or inconsistent six-band assessment.");
+                }
+            });
+            double grade = Math.round(assessment.band() * maxScore * 100.0) / 100.0;
+            return GradeResult.graded(grade, assessment.quality(), assessment.summary(), usedDefaultRubric);
         } catch (AiProviderFailure e) {
             logger.warn("AI grading stopped submission={} reason=provider_failure httpStatus={} operational={}",
                 submission.getId(), e.getHttpStatus(), e.isOperational());
             return GradeResult.failed(e.getMessage());
-        }
-        if (text.isBlank()) {
-            logger.warn("AI grading rejected submission={} reason=empty_response", submission.getId());
-            return GradeResult.failed("The AI returned no grading result.");
-        }
-        try {
-            AiRubricAssessment assessment = AiRubricAssessment.parse(parseJsonResult(text), hacks);
-            double grade = Math.round(assessment.band() * maxScore * 100.0) / 100.0;
-            return GradeResult.graded(grade, assessment.quality(), assessment.summary(), usedDefaultRubric);
-        } catch (IllegalArgumentException e) {
-            logger.warn("AI grading rejected submission={} reason=invalid_six_band_assessment", submission.getId());
-            return GradeResult.failed("The AI returned an incomplete or inconsistent six-band assessment.");
         }
     }
 
@@ -984,22 +981,6 @@ public class AssignmentAiGradingService {
             }
         });
         return reflections;
-    }
-
-    private JsonNode parseJsonResult(String text) throws Exception {
-        String normalized = text.replaceFirst("^```(?:json)?\\s*", "")
-                .replaceFirst("\\s*```$", "")
-                .trim();
-        int objectStart = normalized.indexOf('{');
-        int objectEnd = normalized.lastIndexOf('}');
-        if (objectStart >= 0 && objectEnd > objectStart) {
-            normalized = normalized.substring(objectStart, objectEnd + 1);
-        }
-        try {
-            return objectMapper.readTree(normalized);
-        } catch (Exception exception) {
-            return objectMapper.createObjectNode().put("feedback", text.trim());
-        }
     }
 
     private String fetchGithubIssue(String owner, String repository, String number) throws Exception {

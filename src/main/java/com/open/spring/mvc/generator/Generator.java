@@ -1,33 +1,26 @@
 package com.open.spring.mvc.generator;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.boot.SpringApplication;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.client.RestTemplate;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiPrompt;
+
 import lombok.Data;
+import lombok.RequiredArgsConstructor;
 
 @RestController // Defines this class as a RESTful controller
 @RequestMapping("/generate") // Base URL path for this controller
 @CrossOrigin(origins = "*") // Enables cross-origin requests from any domain
+@RequiredArgsConstructor
 public class Generator {
 
-    private static final Logger logger = LoggerFactory.getLogger(Generator.class);
-    
-    private static final String GROQ_API_KEY = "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";
-    private static final String API_URL = "https://api.groq.com/openai/v1/chat/completions";
+    private final AiGradingRouter router;
 
     public static void main(String[] args) {
         SpringApplication.run(Generator.class, args);
@@ -35,12 +28,7 @@ public class Generator {
 
     @PostMapping("/question")
     public ResponseEntity<String> generateQuestion(@RequestBody UserRequest userRequest) {
-        logger.info("Received request to generate question for topic: {}", userRequest.getTopic());
-        
-        String prompt = createPrompt(userRequest);
-        String generatedQuestion = callGroqAPI(prompt);
-        
-        return ResponseEntity.ok(generatedQuestion);
+        return ResponseEntity.ok(router.generateForCurrentUser(AiPrompt.text(createPrompt(userRequest))));
     }
 
     private String createPrompt(UserRequest userRequest) {
@@ -58,32 +46,6 @@ public class Generator {
         return prompt.toString();
     }
 
-    private String callGroqAPI(String prompt) {
-        RestTemplate restTemplate = new RestTemplate();
-        
-        HttpHeaders headers = new HttpHeaders();
-        headers.set("Content-Type", "application/json");
-        headers.set("Authorization", "Bearer " + GROQ_API_KEY);
-        
-        String requestBody = String.format("{\"model\": \"llama3-8b-8192\", \"messages\": [{\"role\": \"user\", \"content\": \"%s\"}]}", prompt);
-        HttpEntity<String> requestEntity = new HttpEntity<>(requestBody, headers);
-        
-        try {
-            ResponseEntity<String> response = restTemplate.exchange(API_URL, HttpMethod.POST, requestEntity, String.class);
-            
-            if (response.getStatusCode() == HttpStatus.OK) {
-                ObjectMapper objectMapper = new ObjectMapper();
-                JsonNode jsonNode = objectMapper.readTree(response.getBody());
-                return jsonNode.get("choices").get(0).get("message").get("content").asText();
-            } else {
-                logger.error("Error calling Groq API: {}", response.getStatusCode());
-                return "Error: " + response.getStatusCode();
-            }
-        } catch (Exception e) {
-            logger.error("Exception while calling Groq API: {}", e.getMessage());
-            return "Error calling Groq API.";
-        }
-    }
 }
 
 // Class to encapsulate the user's input

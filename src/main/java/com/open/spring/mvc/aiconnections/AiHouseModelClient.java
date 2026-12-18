@@ -14,7 +14,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -24,7 +24,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
  * Calls the self-hosted models (Qwen, Gemma) through the OpenAI-compatible chat API that Ollama,
- * vLLM and llama.cpp all serve. Used only by night grading, so its timeout is long. Settings come
+ * vLLM and llama.cpp all serve. Settings come
  * from {@link AiHouseSettingsRepository} on every call. When the server can't be reached, the house
  * model is treated as down for ten minutes so a dead GPU box costs one connect timeout, not one
  * per submission. Failures carry application messages only, never a provider body or key.
@@ -34,7 +34,6 @@ public class AiHouseModelClient {
     private static final Logger logger = LoggerFactory.getLogger(AiHouseModelClient.class);
     static final Duration BREAKER = Duration.ofMinutes(10);
     private static final Duration LIST_TIMEOUT = Duration.ofSeconds(10);
-    private static final Pattern THINK_BLOCK = Pattern.compile("(?is)<think>.*?</think>");
 
     /** A model's answer and which model gave it. */
     public record Reply(String model, String text) {
@@ -84,17 +83,13 @@ public class AiHouseModelClient {
         return clock.instant().isBefore(downUntil) ? downUntil : null;
     }
 
-    /** Asks for a JSON answer (grading). See {@link #generate(String, boolean)}. */
+    /** The admin's test prompt checks the configured server only, with its configured timeout. */
     public Reply generate(String prompt) {
-        return generate(prompt, true);
+        return generate(AiPrompt.json(prompt), false, Function.identity());
     }
 
-    /**
-     * Asks the primary model, then the backup. {@code json} requests JSON output (grading); plain
-     * text (rubrics) must not, or the server forces JSON. Throws {@link AiProviderFailure} when
-     * neither model answers.
-     */
-    public Reply generate(String prompt, boolean json) {
+    /** A waiting user has one time budget across the primary, backup and JSON-mode retry. */
+    public <T> T generate(AiPrompt prompt, boolean interactive, Function<Reply, T> readAnswer) {
         AiHouseSettingsRepository.HouseSettings current = settings.current();
         if (!current.modelConfigured()) {
             throw new AiProviderFailure(true, "No house model is configured.");
@@ -102,14 +97,16 @@ public class AiHouseModelClient {
         if (clock.instant().isBefore(downUntil)) {
             throw new AiProviderFailure(true, "The house model server is unreachable; it will be retried later.");
         }
+        Instant deadline = interactive ? clock.instant().plus(prompt.timeout()) : null;
         String key = settings.apiKey();
         AiProviderFailure last = null;
         for (String model : current.models()) {
             long started = System.nanoTime();
             try {
-                String text = chat(current, key, model, prompt, json);
+                String text = chat(current, key, model, prompt, prompt.json(), deadline);
+                T answer = readAnswer.apply(new Reply(model, text));
                 logger.info("House model answered model={} elapsedMs={}", model, (System.nanoTime() - started) / 1_000_000);
-                return new Reply(model, text);
+                return answer;
             } catch (Unreachable e) {
                 downUntil = clock.instant().plus(BREAKER);
                 logger.warn("House model server unreachable; skipping it until {}", downUntil);
@@ -144,48 +141,35 @@ public class AiHouseModelClient {
         }
     }
 
-    String chat(AiHouseSettingsRepository.HouseSettings current, String key, String model, String prompt,
-            boolean jsonMode) {
-        // Only a user message: some Gemma chat templates reject a system role.
+    private String chat(AiHouseSettingsRepository.HouseSettings current, String key, String model, AiPrompt prompt,
+            boolean jsonMode, Instant deadline) {
+        Duration timeout = Duration.ofSeconds(current.timeoutSeconds());
+        if (deadline != null) {
+            Duration remaining = Duration.between(clock.instant(), deadline);
+            if (remaining.isZero() || remaining.isNegative()) {
+                throw new AiProviderFailure(true, "The house model exceeded its interactive time limit.");
+            }
+            if (remaining.compareTo(timeout) < 0) timeout = remaining;
+        }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", model);
-        body.put("messages", List.of(Map.of("role", "user", "content", prompt)));
-        body.put("temperature", 0.2);
+        body.put("messages", prompt.messages(prompt.instruction()));
+        body.put("temperature", prompt.houseTemperature());
         body.put("stream", false);
         if (jsonMode) {
             body.put("response_format", Map.of("type", "json_object"));
         }
         JsonNode response;
         try {
-            response = send(current.baseUrl() + "/chat/completions", key, body,
-                    Duration.ofSeconds(current.timeoutSeconds()));
-        } catch (AiProviderFailure e) {
-            if (jsonMode && e.getHttpStatus() == 400) {
+            response = send(current.baseUrl() + "/chat/completions", key, body, timeout);
+        } catch (AiProviderFailure.RejectedRequest e) {
+            if (jsonMode && (e.getHttpStatus() == 400 || e.isOperational())) {
                 // Some servers or models don't support response_format; the prompt already asks for JSON.
-                return chat(current, key, model, prompt, false);
+                return chat(current, key, model, prompt, false, deadline);
             }
-            throw e;
+            throw new AiProviderFailure(true, "The house model could not handle the request.", e.getHttpStatus());
         }
-        JsonNode choice = response.path("choices").path(0);
-        if ("content_filter".equals(choice.path("finish_reason").asText())) {
-            throw new AiProviderFailure(false, "The house model declined to answer.");
-        }
-        // reasoning_content (vLLM, Ollama) is ignored; only the answer is used.
-        String text = stripThinking(choice.path("message").path("content").asText(""));
-        if (text.isBlank()) {
-            throw new AiProviderFailure(true, "The house model returned an empty answer.");
-        }
-        return text;
-    }
-
-    /** Removes Qwen-style thinking, which can contain braces that would confuse the JSON parser. */
-    static String stripThinking(String text) {
-        String result = THINK_BLOCK.matcher(text == null ? "" : text).replaceAll("");
-        int unclosed = result.toLowerCase().lastIndexOf("</think>");
-        if (unclosed >= 0) {
-            result = result.substring(unclosed + "</think>".length());
-        }
-        return result.trim();
+        return AiAnswer.chatText(response);
     }
 
     private JsonNode send(String url, String key, Map<String, Object> body, Duration timeout) {
@@ -204,13 +188,11 @@ public class AiHouseModelClient {
             HttpResponse<String> response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
             int status = response.statusCode();
             if (status < 200 || status >= 300) {
-                boolean operational = status == 401 || status == 403 || status == 404 || status == 408
-                        || status == 429 || status >= 500;
-                throw new AiProviderFailure(operational, "House model request failed (HTTP " + status + ").", status);
+                throw AiProviderFailure.httpError(mapper, status, response.body(), false);
             }
             JsonNode result = mapper.readTree(response.body());
             if (result == null || !result.isObject()) {
-                throw new AiProviderFailure(true, "The house model returned an invalid response.");
+                throw new AiProviderFailure.InvalidAnswer("The house model returned an invalid response.");
             }
             return result;
         } catch (InterruptedException e) {
@@ -219,14 +201,14 @@ public class AiHouseModelClient {
         } catch (ConnectException | HttpConnectTimeoutException e) {
             throw new Unreachable();
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-            throw new AiProviderFailure(true, "The house model returned an invalid response.");
+            throw new AiProviderFailure.InvalidAnswer("The house model returned an invalid response.");
         } catch (IOException e) {
             if (e.getCause() instanceof ConnectException) {
                 throw new Unreachable();
             }
             throw new AiProviderFailure(true, "The house model timed out or the connection dropped.");
         } catch (IllegalArgumentException e) {
-            throw new AiProviderFailure(false, "The house model server URL is invalid.");
+            throw new AiProviderFailure(true, "The house model configuration or credential is invalid.");
         }
     }
 

@@ -2,8 +2,10 @@
 
 A teacher checks one assignment for copied work. Spring compares every student's latest
 submission, keeps the closest pairs, and asks the AI about each pair through the same path as
-grading, `AiGradingRouter` (see [grading-architecture.md](grading-architecture.md#night-grading)):
-the house model first, then the teacher's personal Gemini and Groq keys, then the school's.
+grading, `AiGradingRouter` (see [provider fallback](grading-architecture.md#provider-fallback)):
+the requesting teacher's Gemini and Groq keys first, then the house model, then system
+Gemini and system Groq. The worker uses the scan's authenticated initiator, never the
+students being compared. A deleted account leaves only school providers.
 OCS Intelligence (`https://ai.opencodingsociety.com/v1`, the school's hosted models) is the house
 model when an admin chooses the **OCS Intelligence** preset on the Night grading tab of
 `/mvc/synergy/ai-queue`. Teachers need no key of their own.
@@ -31,13 +33,13 @@ requests, possibly on the teacher's own keys.
 4. **Prefilter** (`SimilarityPrefilter`): token 5-gram shingles and Jaccard similarity. Pairs at or
    above `similarity.prefilter-threshold` (0.3) are kept, most similar first, at most
    `similarity.max-ai-pairs` (40).
-5. **AI** (`SimilarityAiJudge`): each kept pair goes to `AiGradingRouter.generateInBackground`
-   (the order overnight grading uses), asking for
-   `{"similar": boolean, "score": 0-100, "reason": "<= 2 sentences"}`. Names are never sent. A
-   reply that isn't that JSON skips the pair (`pairsSkipped`); only `similar: true` stores a
+5. **AI** (`SimilarityAiJudge`): each kept pair goes to `AiGradingRouter.generate`, asking for
+   `{"similar": boolean, "score": 0-100, "reason": "<= 2 sentences"}`. Names are never sent.
+   An invalid verdict tries the next provider. If the final answer is still invalid the
+   pair is skipped (`pairsSkipped`); only `similar: true` stores a
    `SimilarityFlagEntity`, with both names, revisions and compared texts as they were. When the
-   router finds no route that answers, the scan stops as FAILED `AI_UNAVAILABLE`: it has already
-   tried every route, so the remaining pairs would fail too. The router's log lines carry
+   providers are unavailable or a provider refuses the request, the scan stops as FAILED
+   `AI_UNAVAILABLE`. The router's log lines carry
    `submission=similarity:<scanId>`.
 
 A FAILED scan's `errorCode` is `AI_UNAVAILABLE`, `INTERRUPTED` or `SCAN_ERROR`.

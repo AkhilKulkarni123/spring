@@ -243,10 +243,15 @@ PUSH_VAPID_SUBJECT=mailto:admin@opencodingsociety.com
 
 ### Personal AI keys and grading
 
-- `GROQ_API_KEY` is the final shared/system grading fallback, not a student's personal key.
-  Students save their own keys through Profile; no manual `.env` entry or database insert
-  is needed for each student.
-- `AI_KEY_ENCRYPTION_KEY` encrypts stored personal Gemini and Groq keys. Generate it once
+- Spring uses one order for AI grading, rubrics, chat and other text generation. Live
+  requests try the signed-in user's Gemini, then their Groq, then **OCS Intelligence →
+  system Gemini → system Groq**. Teachers and students can connect their own keys in
+  Profile. A teacher regrading a student's work never uses the student's keys.
+- Scheduled work, backlog and manually started queue runs use only the three school
+  options. Missing options are skipped. To use OCS Intelligence, an admin selects it
+  and a primary model under **AI queue → Night grading**. The model can answer during
+  the day even when night grading is off. See [provider fallback](docs/grading-architecture.md#provider-fallback).
+- `AI_KEY_ENCRYPTION_KEY` encrypts personal keys and the house API key saved in the UI. Generate it once
   with `openssl rand -base64 32`, store it securely, and use the same value on every Spring
   instance. Back it up separately from the database. Replacing or losing it makes existing
   encrypted keys unreadable and requires users to reconnect.
@@ -260,11 +265,11 @@ PUSH_VAPID_SUBJECT=mailto:admin@opencodingsociety.com
   saved for manual review.
 - `GROQ_GRADING_MODEL` selects the model for both personal and shared Groq requests.
   It defaults to `llama-3.1-8b-instant` when omitted. Use a supported model ID with access
-  and quota for the intended accounts. Setting it explicitly blank disables Groq grading
+  and quota for the intended accounts. Setting it explicitly blank disables Groq generation
   and personal Groq connections.
 - `GROQ_SERVER` configures the Groq chat-completions URL; key validation uses the `/models`
   endpoint under the same API base. `GEMINI_API_URL` likewise applies to personal and
-  system Gemini grading.
+  system Gemini generation.
 - After deployment/restart, an authenticated `GET /api/ai-connections` should report
   `available: true` and `modelConfigured: true` for the intended providers. This confirms
   local configuration/storage readiness, not live model access or quota.

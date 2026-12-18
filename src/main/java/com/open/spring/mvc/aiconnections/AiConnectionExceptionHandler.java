@@ -11,4 +11,11 @@ public class AiConnectionExceptionHandler {
         return ResponseEntity.status(e.getStatus()).cacheControl(CacheControl.noStore())
             .body(Map.of("code", e.getCode(), "error", e.getMessage()));
     }
+
+    @ExceptionHandler(AiProviderFailure.class)
+    public ResponseEntity<Map<String, String>> providerFailure(AiProviderFailure e) {
+        int status = e.getHttpStatus() == 429 ? 429 : 500;
+        return ResponseEntity.status(status).cacheControl(CacheControl.noStore())
+                .body(Map.of("error", e.getMessage()));
+    }
 }

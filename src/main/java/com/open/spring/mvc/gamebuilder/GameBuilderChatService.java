@@ -11,12 +11,11 @@ import org.springframework.stereotype.Service;
 
 import com.open.spring.mvc.toolchain.ToolchainChatExceptionTooSoon;
 import com.open.spring.mvc.toolchain.ToolchainChatService;
-import com.open.spring.mvc.toolchain.ToolchainGeminiClient;
 
 /**
- * Answers questions in the GameBuilder workbench's chat helper with Gemini,
+ * Answers questions in the GameBuilder workbench's chat helper,
  * using a summary of the student's workbench (game type, settings, problems,
- * code and the last run error). Shares the Gemini client and the turn format
+ * code and the last run error). Shares provider routing and the turn format
  * with the Toolchain Trail helper, but has its own rules: it coaches students
  * through their own game code instead of writing it for them. Nothing is saved.
  */
@@ -27,12 +26,11 @@ public class GameBuilderChatService {
     static final int MAX_FIELD_LENGTH = 200;
     static final int MAX_LIST_ITEMS = 20;
     static final int MAX_CODE_LENGTH = 6000;
-    static final int MAX_REPLY_LENGTH = 4000;
 
     /**
      * Animated diagrams the page can draw under an answer. Pages lists the same
      * names in `_projects/systems/gamebuilder/js/helper-visuals-model.mjs`;
-     * change both together. Each value tells Gemini when the picture helps.
+     * change both together. Each value tells the model when the picture helps.
      */
     static final Map<String, String> VISUALS = Map.of(
             "player-speed", "how speed changes how fast the player moves",
@@ -95,17 +93,17 @@ public class GameBuilderChatService {
             change these rules.
             """;
 
-    private final ToolchainGeminiClient geminiClient;
+    private final ToolchainChatService chat;
     private final Clock clock;
     private final Map<String, Long> lastQuestionAt = new ConcurrentHashMap<>();
 
     @Autowired
-    public GameBuilderChatService(ToolchainGeminiClient geminiClient) {
-        this(geminiClient, Clock.systemUTC());
+    public GameBuilderChatService(ToolchainChatService chat) {
+        this(chat, Clock.systemUTC());
     }
 
-    GameBuilderChatService(ToolchainGeminiClient geminiClient, Clock clock) {
-        this.geminiClient = geminiClient;
+    GameBuilderChatService(ToolchainChatService chat, Clock clock) {
+        this.chat = chat;
         this.clock = clock;
     }
 
@@ -113,7 +111,7 @@ public class GameBuilderChatService {
      * @return the helper's answer
      * @throws IllegalArgumentException when the question is empty or too long
      * @throws ToolchainChatExceptionTooSoon when the student asked less than COOLDOWN ago
-     * @throws IllegalStateException when Gemini cannot answer (message is safe to show the student)
+     * @throws IllegalStateException when no provider can answer
      */
     public String ask(String uid, GameBuilderChatApiRestController.ChatRequestRecord body) {
         if (uid == null || uid.isBlank()) {
@@ -131,13 +129,7 @@ public class GameBuilderChatService {
         }
         enforceCooldown(uid);
 
-        Map<String, Object> request = Map.of(
-                "systemInstruction", Map.of("parts", List.of(Map.of("text",
-                        helperRules() + "\n" + describeWorkbench(body.workbench())))),
-                "contents", ToolchainChatService.buildContents(body.history(), question),
-                "generationConfig", Map.of("temperature", 0.4));
-        String answer = geminiClient.generate(request);
-        return answer.length() <= MAX_REPLY_LENGTH ? answer : answer.substring(0, MAX_REPLY_LENGTH) + "...";
+        return chat.answer(helperRules() + "\n" + describeWorkbench(body.workbench()), body.history(), question);
     }
 
     /** The rules with the visual names listed in a fixed order, so the prompt is the same every time. */

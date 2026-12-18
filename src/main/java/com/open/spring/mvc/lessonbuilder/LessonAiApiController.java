@@ -21,7 +21,9 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.open.spring.mvc.aiconnections.AiAnswer;
 import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiPrompt;
 import com.open.spring.mvc.aiconnections.AiProviderFailure;
 import com.open.spring.mvc.aiconnections.AiRequestGuard;
 import com.open.spring.mvc.person.Person;
@@ -41,7 +43,7 @@ import jakarta.servlet.http.HttpServletRequest;
  * points at lines, and it always fixes syntax, a line or two at a time. A reply with a longer code block has
  * that block taken out, so the hint can't hand over a finished cell.
  *
- * It goes through {@link AiGradingRouter#generateForPerson}: the person's own keys (Profile, AI connections),
+ * It goes through {@link AiGradingRouter}: the person's own keys (Profile, AI connections),
  * then OCS Intelligence when an admin has picked it as the house model, then the school's keys.
  */
 @RestController
@@ -99,21 +101,21 @@ public class LessonAiApiController {
         }
         if (!allow(person.getId())) return error(429, "That's " + PER_HOUR + " AI hints this hour. Try again later.");
 
-        String answer;
+        String hint;
         String previous = MDC.get("aiSubmissionId");
         MDC.put("aiSubmissionId", "lesson-ai:" + person.getId());
         try {
-            answer = router.generateForPerson(prompt, person);
+            hint = router.generate(AiPrompt.json(prompt), person, this::hintFrom);
+        } catch (AiProviderFailure.InvalidAnswer e) {
+            return error(502, "The AI's answer didn't make sense. Try again.");
         } catch (AiProviderFailure e) {
-            logger.warn("Lesson AI failed person={} operational={}: {}", person.getId(), e.isOperational(), e.getMessage());
+            logger.warn("Lesson AI failed person={} operational={}", person.getId(), e.isOperational());
             return e.isOperational()
                 ? error(503, "No AI could answer right now. Try again in a minute, or add your own key on your Profile page.")
                 : error(422, "The AI declined that request. Try asking another way.");
         } finally {
             if (previous == null) MDC.remove("aiSubmissionId"); else MDC.put("aiSubmissionId", previous);
         }
-        String hint = hintFrom(answer);
-        if (hint == null) return error(502, "The AI's answer didn't make sense. Try again.");
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(Map.of("hint", hint));
     }
 
@@ -159,19 +161,11 @@ public class LessonAiApiController {
             """.formatted(quote(text(lesson, "title")), quote(text(lesson, "language")), quote(listing.toString()));
     }
 
-    /** The reply's hint, with any code block longer than a syntax fix taken out, or null when there is none. */
+    /** The reply's hint, with any code block longer than a syntax fix taken out. */
     String hintFrom(String answer) {
-        if (answer == null) return null;
-        int start = answer.indexOf('{'), end = answer.lastIndexOf('}');
-        if (start < 0 || end < start) return null;
-        String hint;
-        try {
-            JsonNode node = mapper.readTree(answer.substring(start, end + 1));
-            hint = node.path("hint").isTextual() ? node.path("hint").asText().strip() : "";
-        } catch (Exception e) {
-            return null;
-        }
-        if (hint.isEmpty()) return null;
+        JsonNode node = AiAnswer.jsonObject(mapper, answer);
+        String hint = node.path("hint").isTextual() ? node.path("hint").asText().strip() : "";
+        if (hint.isEmpty()) throw new AiProviderFailure.InvalidAnswer("Invalid lesson hint.");
         Matcher fences = FENCE.matcher(hint);
         StringBuilder kept = new StringBuilder();
         while (fences.find()) {

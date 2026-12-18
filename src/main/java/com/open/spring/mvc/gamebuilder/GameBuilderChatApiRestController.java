@@ -18,7 +18,7 @@ import com.open.spring.mvc.toolchain.ToolchainChatExceptionTooSoon;
 
 /**
  * The GameBuilder workbench's Build Helper: a signed-in student asks about the
- * game they are building and Gemini answers using a summary of their workbench.
+ * game they are building and the AI answers using a summary of their workbench.
  * Nothing is saved; the page keeps the conversation.
  */
 @RestController
@@ -77,7 +77,7 @@ public class GameBuilderChatApiRestController {
      * @param user the signed-in student
      * @param body the question, workbench summary and recent turns
      * @return 200 with {"answer": ...}, 401 when signed out, 400 for an invalid question,
-     *         429 during the cooldown, or 503 when Gemini cannot answer
+     *         429 during the cooldown, or 503 when no AI provider can answer
      */
     @PostMapping
     public ResponseEntity<?> ask(

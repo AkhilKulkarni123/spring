@@ -70,7 +70,7 @@ class AssignmentNightGradingServiceTest {
         when(queue.tryAcquireRun()).thenReturn(true);
         when(assignmentRepo.findById(5L)).thenReturn(Optional.of(homework));
         when(assignmentRepo.findById(10L)).thenReturn(Optional.of(lesson));
-        when(queue.ensureAiRubric(any(), eq(true))).thenReturn(true);
+        when(queue.ensureAiRubric(any())).thenReturn(true);
     }
 
     private static AiHouseSettingsRepository.HouseSettings houseSettings() {
@@ -115,6 +115,18 @@ class AssignmentNightGradingServiceTest {
     }
 
     @Test
+    void nightQueueShowsTheActivePassRegardlessOfWhichProviderIsGrading() {
+        var realQueue = new AssignmentAiRegradeService(mock(AssignmentSubmissionJPA.class), assignmentRepo,
+                mock(SubmissionAiGrader.class), gradingService, mock(AssignmentRubricService.class), jdbc, settings);
+        assertTrue(realQueue.tryAcquireRun());
+        var snapshot = realQueue.queueSnapshot();
+        assertTrue(snapshot.running());
+        assertEquals(0, snapshot.nextRunInSeconds());
+        realQueue.releaseRun();
+        assertFalse(realQueue.queueSnapshot().running());
+    }
+
+    @Test
     void outsideTheWindowTheTickDoesNothing() {
         queued.add(submissionRow(1, 5));
         when(settings.isNightWindowOpen()).thenReturn(false);
@@ -131,14 +143,14 @@ class AssignmentNightGradingServiceTest {
         ungraded.add(submissionRow(2, 5));
         rubricless.add(assignmentRow(10));
         gradesSucceed();
-        when(queue.ensureAiRubric(lesson, true)).thenAnswer(call -> rubricless.removeIf(row -> true));
+        when(queue.ensureAiRubric(lesson)).thenAnswer(call -> rubricless.removeIf(row -> true));
 
         night.tick();
 
         var order = inOrder(queue);
         order.verify(queue).gradeOnce(1L, homework, true, true);
         order.verify(queue).gradeOnce(2L, homework, false, true);
-        order.verify(queue).ensureAiRubric(lesson, true);
+        order.verify(queue).ensureAiRubric(lesson);
         order.verify(queue).releaseRun();
         var run = night.status().lastRun();
         assertEquals(2, run.graded());
@@ -185,15 +197,13 @@ class AssignmentNightGradingServiceTest {
     }
 
     @Test
-    void aServerThatGoesDownMidRunLeavesTheItemForLater() {
+    void providerExhaustionLeavesTheItemForLater() {
         queued.add(submissionRow(1, 5));
         when(queue.gradeOnce(1L, homework, true, true)).thenReturn(GradingOutcome.AI_FAILED);
-        when(house.isAvailable()).thenReturn(true, true, false); // tick, loop check, after the failure
 
         night.tick();
 
         assertEquals("no work left", night.status().lastRun().endReason());
-        when(house.isAvailable()).thenReturn(true);
         assertNull(night.nextItem()); // Exhaustion is tried once per night, not in a tight retry loop.
     }
 
@@ -201,7 +211,7 @@ class AssignmentNightGradingServiceTest {
     void missingRubricStillAllowsSharedGraderDefault() {
         queued.add(submissionRow(1, 5));
         queued.add(submissionRow(2, 5));
-        when(queue.ensureAiRubric(homework, true)).thenReturn(false);
+        when(queue.ensureAiRubric(homework)).thenReturn(false);
 
         night.tick();
 
@@ -275,7 +285,7 @@ class AssignmentNightGradingServiceTest {
         assertEquals("no work left", night.status().lastRun().endReason());
     }
 
-    /** The daytime paths stay off the paid models during the night window. */
+    /** Daytime requests defer their automatic work to the night queue. */
     @Nested
     class DaytimePathsAtNight {
         @Test
@@ -286,7 +296,7 @@ class AssignmentNightGradingServiceTest {
             work.setRevision(3);
             when(gradingService.flagForAiRegrade(100L, 3)).thenReturn(true);
 
-            var result = grader.autoGrade(work);
+            var result = grader.autoGrade(work, AssignmentCreatorFixtures.student(7L, "student"));
 
             assertEquals(GradingOutcome.AI_FAILED, result.outcome());
             assertEquals("Queued for night grading.", result.detail());
@@ -302,22 +312,23 @@ class AssignmentNightGradingServiceTest {
             var work = submission(100L, assignment(10L, "pilot"));
             when(gradingService.currentState(100L)).thenReturn(Optional.of(new SubmissionGradingState(
                     100L, 1, null, null, null, null, null, null, false, null, null, false, null)));
-            when(aiGradingService.grade(work)).thenReturn(AssignmentAiGradingService.GradeResult.failed("x"));
+            var student = AssignmentCreatorFixtures.student(7L, "student");
+            when(aiGradingService.grade(work, student)).thenReturn(AssignmentAiGradingService.GradeResult.failed("x"));
 
-            grader.autoGrade(work);
+            grader.autoGrade(work, student);
 
-            verify(aiGradingService).grade(work);
+            verify(aiGradingService).grade(work, student);
         }
 
         @Test
-        void theCloudQueueAndRubricRequestsWaitForMorning() {
-            var cloud = new AssignmentAiRegradeService(mock(AssignmentSubmissionJPA.class), assignmentRepo,
+        void theDaytimeQueueAndRubricRequestsWaitForMorning() {
+            var daytime = new AssignmentAiRegradeService(mock(AssignmentSubmissionJPA.class), assignmentRepo,
                     mock(SubmissionAiGrader.class), gradingService, mock(AssignmentRubricService.class), jdbc,
-                    settings, house);
+                    settings);
 
-            cloud.runOnce();
-            assertFalse(cloud.runQueueNow());
-            cloud.requestRubric(10L, "lesson", "", "");
+            daytime.runOnce();
+            assertFalse(daytime.runQueueNow());
+            daytime.requestRubric(10L, "lesson", "", "");
 
             verify(jdbc, never()).queryForList(contains("needs_ai_regrade = 1"));
             verify(assignmentRepo, never()).findById(anyLong());

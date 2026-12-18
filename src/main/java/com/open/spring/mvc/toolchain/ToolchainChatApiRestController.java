@@ -15,7 +15,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * The game's Station Helper: a signed-in student asks for help at any station
- * and Gemini answers using their progress. Nothing is saved; the page keeps the
+ * and the AI answers using their progress. Nothing is saved; the page keeps the
  * conversation.
  */
 @RestController
@@ -77,7 +77,7 @@ public class ToolchainChatApiRestController {
      * @param user the signed-in student
      * @param body the question, progress and recent turns
      * @return 200 with {"answer": ...}, 401 when signed out, 400 for an invalid question,
-     *         429 during the cooldown, or 503 when Gemini cannot answer
+     *         429 during the cooldown, or 503 when no AI provider can answer
      */
     @PostMapping
     public ResponseEntity<?> ask(

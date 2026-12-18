@@ -191,7 +191,7 @@ class AssignmentSubmissionManualGradeTest {
 
     @Test
     void anAiRegradeOfAnOverriddenSubmissionSucceedsAndKeepsTheManualGrade() {
-        when(aiGrader.grade(ownedSubmission))
+        when(aiGrader.grade(ownedSubmission, mort))
                 .thenReturn(GradingResult.of(GradingOutcome.MANUAL_OVERRIDE_KEPT, state(1, 0.8, 0.5, 0.8)));
 
         ResponseEntity<?> response = controller.aiGradeSubmission(100L, register(mort, "ROLE_TEACHER"));
@@ -206,7 +206,7 @@ class AssignmentSubmissionManualGradeTest {
     void theAiGraderGetsTheLoadedAssignmentNotALazyProxy() {
         Assignment loaded = assignment(10L, "pilot", creator);
         when(assignmentRepo.findById(10L)).thenReturn(Optional.of(loaded));
-        when(aiGrader.grade(any())).thenReturn(GradingResult.of(GradingOutcome.AI_GRADE_APPLIED, state(1, 0.6, 0.6, null)));
+        when(aiGrader.grade(any(), same(mort))).thenReturn(GradingResult.of(GradingOutcome.AI_GRADE_APPLIED, state(1, 0.6, 0.6, null)));
 
         controller.aiGradeSubmission(100L, register(mort, "ROLE_TEACHER"));
 
@@ -216,7 +216,7 @@ class AssignmentSubmissionManualGradeTest {
     @Test
     void aiFailuresMapToTheirStatusesWithTheGradersExplanation() {
         UserDetails caller = register(mort, "ROLE_TEACHER");
-        when(aiGrader.grade(any())).thenReturn(
+        when(aiGrader.grade(any(), same(mort))).thenReturn(
                 new GradingResult(GradingOutcome.AI_NOT_GRADEABLE, state(1, null, null, null), "Link can't be read"),
                 new GradingResult(GradingOutcome.AI_FAILED, state(1, null, null, null), "Gemini returned HTTP 503"));
 
@@ -231,19 +231,19 @@ class AssignmentSubmissionManualGradeTest {
 
     @Test
     void aStudentTeacherMayRequestAnAiRegradeButTheAuthorMayNot() {
-        when(aiGrader.grade(any())).thenReturn(GradingResult.of(GradingOutcome.AI_GRADE_APPLIED, state(1, 0.6, 0.6, null)));
+        when(aiGrader.grade(any(), same(creator))).thenReturn(GradingResult.of(GradingOutcome.AI_GRADE_APPLIED, state(1, 0.6, 0.6, null)));
 
         assertEquals(200, controller.aiGradeSubmission(100L, register(creator, "ROLE_STUDENT")).getStatusCode().value());
         ResponseEntity<?> denied = controller.aiGradeSubmission(100L, register(author, "ROLE_STUDENT"));
 
         assertEquals(403, denied.getStatusCode().value());
         assertEquals(GradingOutcome.NOT_PERMITTED, body(denied).outcome());
-        verify(aiGrader, times(1)).grade(any());
+        verify(aiGrader, times(1)).grade(any(), same(creator));
     }
 
     @Test
     void anAiRegradeAfterCloseIsRefusedAsFinal() {
-        when(aiGrader.grade(any())).thenReturn(GradingResult.of(GradingOutcome.ASSIGNMENT_CLOSED, state(1, 0.6, 0.6, null)));
+        when(aiGrader.grade(any(), same(mort))).thenReturn(GradingResult.of(GradingOutcome.ASSIGNMENT_CLOSED, state(1, 0.6, 0.6, null)));
 
         ResponseEntity<?> response = controller.aiGradeSubmission(100L, register(mort, "ROLE_TEACHER"));
 
@@ -260,7 +260,7 @@ class AssignmentSubmissionManualGradeTest {
                 false, null, register(author, "ROLE_STUDENT"));
 
         assertEquals(409, response.getStatusCode().value());
-        verify(aiGrader, never()).autoGrade(any());
+        verify(aiGrader, never()).autoGrade(any(), any());
     }
 
     // ---- revisions ----
@@ -276,7 +276,7 @@ class AssignmentSubmissionManualGradeTest {
         assertEquals(200, response.getStatusCode().value());
         verify(gradingService).revise(same(ownedSubmission),
                 eq(Map.of("type", "link", "url", "https://example.com/v2", "notes", "")), same(author));
-        verify(aiGrader).autoGrade(ownedSubmission);
+        verify(aiGrader).autoGrade(ownedSubmission, author);
     }
 
     @Test
@@ -289,7 +289,7 @@ class AssignmentSubmissionManualGradeTest {
 
         assertEquals(200, response.getStatusCode().value());
         assertEquals("new comment", ownedSubmission.getComment());
-        verify(aiGrader, never()).autoGrade(any());
+        verify(aiGrader, never()).autoGrade(any(), any());
     }
 
     @Test
@@ -301,7 +301,7 @@ class AssignmentSubmissionManualGradeTest {
                 false, null, register(author, "ROLE_STUDENT"));
 
         assertEquals(409, response.getStatusCode().value());
-        verify(aiGrader, never()).autoGrade(any());
+        verify(aiGrader, never()).autoGrade(any(), any());
     }
 
     // ---- history ----

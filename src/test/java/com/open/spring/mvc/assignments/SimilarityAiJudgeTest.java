@@ -3,39 +3,40 @@ package com.open.spring.mvc.assignments;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.mockito.ArgumentCaptor;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiProvider;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.open.spring.mvc.person.Person;
 
-/** Reading the AI's verdict defensively. The grading router is mocked: no network. */
+/** Reading the AI's verdict defensively, with no network. */
 class SimilarityAiJudgeTest {
 
-    private final AiGradingRouter router = mock(AiGradingRouter.class);
-    private final SimilarityAiJudge judge = new SimilarityAiJudge(router, new ObjectMapper());
+    private final AiTestProvider provider = new AiTestProvider();
+    private final SimilarityAiJudge judge = new SimilarityAiJudge(provider.router, new ObjectMapper());
 
     @Test
     void asksThroughTheGradingRouterForTheTeacher() {
-        Person teacher = AssignmentCreatorFixtures.student(3L, "teacher");
-        when(router.generateInBackground(anyString(), eq(teacher)))
-                .thenReturn("{\"similar\": true, \"score\": 87, \"reason\": \"Same helper and the same off-by-one.\"}");
+        Person teacher = AssignmentCreatorFixtures.teacher(3L, "teacher");
+        provider.reply("{\"similar\": true, \"score\": 87, \"reason\": \"Same helper and the same off-by-one.\"}");
         assertEquals(Optional.of(new SimilarityAiJudge.Verdict(true, 87, "Same helper and the same off-by-one.")),
                 judge.judge(teacher, "code a", "code b"));
-        ArgumentCaptor<String> prompt = ArgumentCaptor.forClass(String.class);
-        verify(router).generateInBackground(prompt.capture(), eq(teacher));
-        assertTrue(prompt.getValue().contains("code a") && prompt.getValue().contains("code b"));
+        verify(provider.connections).credential(3L, AiProvider.gemini);
+        String prompt = provider.prompt().text();
+        assertTrue(prompt.contains("code a") && prompt.contains("code b"));
+    }
+
+    @Test
+    void anInvalidVerdictAfterFallbackSkipsJustThatPair() {
+        provider.reply("not a verdict");
+        assertTrue(judge.judge(null, "code a", "code b").isEmpty());
     }
 
     @Test

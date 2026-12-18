@@ -5,8 +5,9 @@ import java.util.List;
 import java.util.Optional;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.open.spring.mvc.S3uploads.FileHandler;
-import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiProvider;
 import com.open.spring.mvc.aiconnections.AiProviderFailure;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.open.spring.mvc.person.Person;
 import com.open.spring.mvc.person.PersonJpaRepository;
 import org.junit.jupiter.api.Test;
@@ -18,9 +19,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class PersonalAiGradingIntegrationTest {
-    private final AiGradingRouter router = mock(AiGradingRouter.class);
+    private final AiTestProvider provider = new AiTestProvider();
     private final AssignmentAiGradingService grader = new AssignmentAiGradingService(
-        new ObjectMapper(), mock(FileHandler.class), router, "https://api.github.com", "", "");
+        new ObjectMapper(), mock(FileHandler.class), provider.router, "https://api.github.com", "", "");
 
     @Test void personalKeyRoutingPreservesUpstreamWeightedInstructionsAndCalculation() throws Exception {
         Person author = student(1L, "alice");
@@ -31,15 +32,17 @@ class PersonalAiGradingIntegrationTest {
         var submission = submission(1L, assignment);
         submission.setSubmitter(author);
         submission.setContent(Map.of("type", "text", "text", "Unmodified starter code"));
-        when(router.generate(anyString(), same(author), eq(2))).thenReturn(SixBandGradingFixtures.response(.55,List.of(
+        when(provider.connections.credential(1L, AiProvider.gemini)).thenReturn(Optional.of("student-gemini"));
+        provider.reply(SixBandGradingFixtures.response(.55,List.of(
             SixBandGradingFixtures.component("Hack #1",.2,.15),
             SixBandGradingFixtures.component("Hack #2",.5,.4))));
-        var result = grader.grade(submission);
+        var result = grader.grade(submission, author);
         assertEquals("graded", result.status());
         assertEquals(0.55, result.grade());
         assertTrue(result.feedback().contains("Weighted Score: 25.0%"));
-        verify(router).generate(argThat(prompt -> prompt.contains("Add lives and reflections")
-            && prompt.contains("Add a fourth button") && prompt.contains("including unattempted components")), same(author), eq(2));
+        verify(provider.client).generate(eq(AiProvider.gemini), eq("student-gemini"), argThat(p -> p.hackCount() == 2
+            && p.text().contains("Add lives and reflections") && p.text().contains("Add a fourth button")
+            && p.text().contains("including unattempted components")));
     }
 
     @Test void personalKeyResponseWithoutRequiredHackScoresCannotBecomeAGrade() throws Exception {
@@ -47,11 +50,12 @@ class PersonalAiGradingIntegrationTest {
         assignment.setHackWeights(AssignmentRubricService.hackWeightsJson(
             "Hack #1 (Weight: 60%) Add lives. Hack #2 (Weight: 40%) Add a button."));
         var submission = submission(1L, assignment);
-        submission.setSubmitter(student(1L, "alice"));
+        Person author = student(1L, "alice");
+        submission.setSubmitter(author);
         submission.setContent(Map.of("type", "text", "text", "Starter code"));
-        when(router.generate(anyString(), any(), eq(2))).thenReturn(
-            "{\"score\":0.9,\"quality\":4,\"feedback\":\"Looks good.\"}");
-        assertEquals("failed", grader.grade(submission).status());
+        when(provider.connections.credential(1L, AiProvider.gemini)).thenReturn(Optional.of("student-gemini"));
+        provider.reply("{\"score\":0.9,\"quality\":4,\"feedback\":\"Looks good.\"}");
+        assertEquals("failed", grader.grade(submission, author).status());
         assertNull(submission.getGrade());
     }
     @Test void compactSizedResponseStillRequiresAllSevenScoresAndUsesUpstreamWeights() throws Exception {
@@ -65,37 +69,39 @@ class PersonalAiGradingIntegrationTest {
         assignment.setHackWeights(mapper.writeValueAsString(hacks));
         var submission = submission(1L, assignment);
         submission.setContent(Map.of("type", "text", "text", "Student work"));
-        when(router.generate(anyString(), isNull(), eq(7))).thenReturn(SixBandGradingFixtures.response(.66, scores));
+        provider.reply(SixBandGradingFixtures.response(.66, scores));
         var result = grader.grade(submission);
+        assertEquals(7, provider.prompt().hackCount());
         assertEquals("graded", result.status());
         assertEquals(0.66, result.grade());
         assertTrue(result.feedback().contains("Hack #7"));
-        when(router.generate(anyString(), isNull(), eq(7))).thenReturn(SixBandGradingFixtures.response(.66, scores.subList(0, 6)));
+        provider.reply(SixBandGradingFixtures.response(.66, scores.subList(0, 6)));
         assertEquals("failed", grader.grade(submission).status());
     }
 
-    @Test void gradingKeepsRubricScalingAndUsesPersistedSubmissionAuthor() throws Exception {
+    @Test void systemGradingKeepsRubricScalingButNeverUsesThePersistedAuthorsKeys() throws Exception {
         Person author = student(1L, "alice");
         Assignment assignment = assignment(1L, "test"); assignment.setPoints(10.0);
         AssignmentSubmission submission = submission(1L, assignment);
         submission.setSubmitter(author); submission.setContent(Map.of("type", "text", "text", "Student answer"));
-        when(router.generate(anyString(), same(author), eq(0))).thenReturn(SixBandGradingFixtures.response(.85,List.of(SixBandGradingFixtures.component("Assignment",1,.8))));
+        provider.reply(SixBandGradingFixtures.response(.85,List.of(SixBandGradingFixtures.component("Assignment",1,.8))));
         var result = grader.grade(submission);
         assertEquals("graded", result.status()); assertEquals(8.5, result.grade());
         assertEquals(3, result.qualityScore()); assertTrue(result.usedDefaultRubric());
-        verify(router).generate(contains("Student answer"), same(author), eq(0));
+        assertTrue(provider.prompt().text().contains("Student answer"));
+        verifyNoInteractions(provider.connections);
     }
     @Test void invalidGradingOutputAndProviderExhaustionDoNotInventAGrade() throws Exception {
         AssignmentSubmission submission = submission(1L, assignment(1L, "test"));
         submission.setContent(Map.of("type", "text", "text", "answer"));
-        when(router.generate(anyString(), isNull(), eq(0))).thenReturn("{\"score\":99,\"quality\":3,\"feedback\":\"wrong\"}");
+        provider.reply("{\"score\":99,\"quality\":3,\"feedback\":\"wrong\"}");
         assertEquals("failed", grader.grade(submission).status());
-        doThrow(new AiProviderFailure(true, "Providers unavailable")).when(router).generate(anyString(), isNull(), eq(0));
+        provider.fail(new AiProviderFailure(true, "Providers unavailable"));
         assertEquals("failed", grader.grade(submission).status()); assertNull(submission.getGrade());
     }
     @Test void ungradeableContentNeverConsumesKeys() throws Exception {
         var submission = submission(1L, assignment(1L, "test")); submission.setContent(Map.of());
-        assertEquals("not_gradeable", grader.grade(submission).status()); verifyNoInteractions(router);
+        assertEquals("not_gradeable", grader.grade(submission).status()); verifyNoInteractions(provider.client, provider.connections);
     }
     @Test void rejectedIdentityCannotSaveOrTriggerGrading() {
         var controller = new AssignmentSubmissionAPIController();
@@ -119,10 +125,11 @@ class PersonalAiGradingIntegrationTest {
         var gradingService = new SubmissionGradingService(submissions, mock(AssignmentJpaRepository.class), mock(SubmissionGradeEventJpaRepository.class),
             new AssignmentAuthorizationService());
         var submission = submission(1L, assignment(1L, "test"));
-        when(ai.grade(submission)).thenReturn(AssignmentAiGradingService.GradeResult.failed("No provider available"));
+        Person student = student(1L, "alice");
+        when(ai.grade(submission, student)).thenReturn(AssignmentAiGradingService.GradeResult.failed("No provider available"));
         openAndLockable(submissions, 1L);
         when(submissions.flagForAiRegrade(1L, 1)).thenReturn(1);
-        var result = new SubmissionAiGrader(ai, gradingService, mock(GradeReviewService.class)).autoGrade(submission);
+        var result = new SubmissionAiGrader(ai, gradingService, mock(GradeReviewService.class)).autoGrade(submission, student);
         assertEquals(GradingOutcome.AI_FAILED, result.outcome());
         assertNull(submission.getGrade()); verify(submissions).flagForAiRegrade(1L, 1);
         verify(submissions, never()).save(any());
@@ -142,7 +149,7 @@ class PersonalAiGradingIntegrationTest {
         when(submissions.save(any())).thenAnswer(invocation -> {
             AssignmentSubmission saved = invocation.getArgument(0); saved.setId(99L); return saved;
         });
-        when(ai.grade(any())).thenReturn(AssignmentAiGradingService.GradeResult.failed("No provider available"));
+        when(ai.grade(any(), same(alice))).thenReturn(AssignmentAiGradingService.GradeResult.failed("No provider available"));
         openAndLockable(submissions, 99L);
         when(submissions.flagForAiRegrade(99L, 1)).thenReturn(1);
         var request = new AssignmentSubmissionAPIController.SubmissionRequestDto(); request.submitterId = 1L;
@@ -152,7 +159,7 @@ class PersonalAiGradingIntegrationTest {
         var dto = (AssignmentSubmissionReturnDto) response.getBody(); assertEquals(99L, dto.id); assertNull(dto.grade);
         verify(submissions, times(1)).save(any()); verify(submissions).flagForAiRegrade(99L, 1);
     }
-    @Test void teacherRegradeKeepsExistingAuthorizationAndPassesSubmissionNotTeacherIdentity() throws Exception {
+    @Test void teacherRegradeKeepsExistingAuthorizationAndUsesTheAuthenticatedTeacher() throws Exception {
         var controller = new AssignmentSubmissionAPIController();
         var people = mock(PersonJpaRepository.class); var submissions = mock(AssignmentSubmissionJPA.class);
         var ai = mock(AssignmentAiGradingService.class); var assignments = mock(AssignmentJpaRepository.class);
@@ -161,16 +168,18 @@ class PersonalAiGradingIntegrationTest {
         ReflectionTestUtils.setField(controller, "assignmentRepo", assignments);
         wireGrading(controller, submissions, ai, assignments);
         ReflectionTestUtils.setField(controller, "assignmentAuthorizationService", new AssignmentAuthorizationService());
-        when(people.findByUid("teacher")).thenReturn(teacher(2L, "teacher"));
+        Person teacher = teacher(2L, "teacher");
+        when(people.findByUid("teacher")).thenReturn(teacher);
         when(people.findByUid("alice")).thenReturn(student(1L, "alice"));
         var submission = submission(1L, assignment(1L, "test")); submission.setSubmitter(student(1L, "alice"));
         when(submissions.findById(1L)).thenReturn(Optional.of(submission));
         when(assignments.findById(1L)).thenReturn(Optional.of(submission.getAssignment()));
-        when(ai.grade(submission)).thenReturn(AssignmentAiGradingService.GradeResult.failed("Unavailable"));
+        when(ai.grade(submission, teacher))
+            .thenReturn(AssignmentAiGradingService.GradeResult.failed("Unavailable"));
         openAndLockable(submissions, 1L);
         assertEquals(403, controller.aiGradeSubmission(1L, login("alice")).getStatusCode().value());
         assertEquals(502, controller.aiGradeSubmission(1L, login("teacher")).getStatusCode().value());
-        verify(ai, times(1)).grade(same(submission));
+        verify(ai, times(1)).grade(same(submission), same(teacher));
     }
     /** Stubs the submission as existing and open. */
     private static void openAndLockable(AssignmentSubmissionJPA submissions, Long id) {

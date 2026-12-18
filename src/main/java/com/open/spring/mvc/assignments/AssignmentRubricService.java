@@ -1,23 +1,18 @@
 package com.open.spring.mvc.assignments;
 
-import java.time.Duration;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.util.List;
-import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.open.spring.mvc.aiconnections.AiHouseModelClient;
+import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiPrompt;
+import com.open.spring.mvc.aiconnections.AiProviderFailure;
+import com.open.spring.mvc.person.Person;
 
 /**
  * Generates a thorough, assignment-specific AI grading rubric from the assignment's
@@ -32,35 +27,17 @@ public class AssignmentRubricService {
     static final String SCORING_POLICY_VERSION = "AI scoring policy: six-bands-v2";
 
     private static final Logger logger = LoggerFactory.getLogger(AssignmentRubricService.class);
-    private static final String DEFAULT_GEMINI_API_URL =
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
-    private static final String FALLBACK_GEMINI_API_URL =
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent";
     private static final int MAX_PAGE_CONTENT_CHARS = 24000;
-    private static final Duration GEMINI_REQUEST_TIMEOUT = Duration.ofSeconds(20);
     private static final Pattern TIER_SCORE = Pattern.compile("(?im)^[\\s#*_]*Score\\s+([0-9]+(?:\\.[0-9]+)?)\\b");
     // "Hack #1 (Weight: 60%)" as it appears in the page text (markdown heading, HTML stripped).
     private static final Pattern WEIGHTED_HACK = Pattern.compile(
             "(?i)\\bHack\\s*#?\\s*(\\d+)\\s*[(\\[]?\\s*(?:weight|worth)\\s*[:=-]?\\s*(\\d+(?:\\.\\d+)?)\\s*%?\\s*[)\\]]?");
     private static final int MAX_HACK_INSTRUCTION_CHARS = 600;
     private static final ObjectMapper JSON = new ObjectMapper();
-    private final ObjectMapper objectMapper;
-    private final HttpClient httpClient;
-    private final String geminiApiKey;
-    private final String geminiApiUrl;
+    private final AiGradingRouter aiRouter;
 
-    private final AiHouseModelClient houseModel;
-
-    public AssignmentRubricService(
-            ObjectMapper objectMapper,
-            AiHouseModelClient houseModel,
-            @Value("${gemini.api.key:}") String geminiApiKey,
-            @Value("${gemini.api.url:" + DEFAULT_GEMINI_API_URL + "}") String geminiApiUrl) {
-        this.objectMapper = objectMapper;
-        this.houseModel = houseModel;
-        this.geminiApiKey = geminiApiKey;
-        this.geminiApiUrl = geminiApiUrl;
-        this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+    public AssignmentRubricService(AiGradingRouter aiRouter) {
+        this.aiRouter = aiRouter;
     }
 
     /**
@@ -70,34 +47,23 @@ public class AssignmentRubricService {
      *                       was created from — the primary grounding for the rubric
      * @param maxScore       the assignment's configured maximum score
      * @return a tiered grading rubric, or {@code null} if generation isn't possible
-     *         (no API key configured, empty page content, or the AI call failed)
+     *         (no usable provider, empty page content, or an invalid response)
      */
     public String generateRubric(
             String assignmentName,
             String description,
             String pageContent,
             Double maxScore) {
-        return generateRubric(assignmentName, description, pageContent, maxScore, false);
+        return generateRubric(assignmentName, description, pageContent, maxScore, null);
     }
 
-    /**
-     * Same as {@link #generateRubric(String, String, String, Double)}; {@code overnight} asks only
-     * the self-hosted model (night grading) and returns null when it is unavailable.
-     */
+    /** Only explicit user actions may supply personal API credentials. */
     public String generateRubric(
             String assignmentName,
             String description,
             String pageContent,
             Double maxScore,
-            boolean overnight) {
-        if (overnight && (houseModel == null || !houseModel.isAvailable())) {
-            logger.info("Skipping overnight rubric generation for '{}': no house model available", assignmentName);
-            return null;
-        }
-        if (!overnight && (geminiApiKey == null || geminiApiKey.isBlank())) {
-            logger.warn("Skipping assignment rubric generation: GEMINI_API_KEY is not configured");
-            return null;
-        }
+            Person requester) {
         if (maxScore == null || !Double.isFinite(maxScore) || maxScore <= 0) {
             logger.warn("Skipping assignment rubric generation for '{}': invalid maximum score {}",
                     assignmentName, maxScore);
@@ -115,24 +81,16 @@ public class AssignmentRubricService {
         String prompt = buildPrompt(assignmentName, description, sourceContent, maxScore);
 
         try {
-            String rubric;
-            if (overnight) {
-                rubric = houseModel.generate(prompt, false).text().trim(); // Plain text, not JSON mode.
-            } else {
-                JsonNode response = objectMapper.readTree(callGemini(prompt));
-                rubric = response.path("candidates").path(0).path("content").path("parts").path(0)
-                        .path("text").asText("").trim();
-            }
-            rubric = SCORING_POLICY_VERSION + "\n\n" + rubric;
-            if (!isAiRubricReady(rubric, maxScore)) {
-                logger.warn("Discarding generated rubric for '{}': its tiers are missing or not scaled to {}",
-                        assignmentName, formatScore(aiTopScore(maxScore)));
-                return null;
-            }
-            return rubric;
-        } catch (Exception e) {
-            logger.warn("Assignment rubric generation failed using {}: {}",
-                    overnight ? "house model" : geminiApiUrl, e.getMessage());
+            return aiRouter.generate(AiPrompt.rubric(prompt), requester, text -> {
+                String rubric = SCORING_POLICY_VERSION + "\n\n" + text.trim();
+                if (!isAiRubricReady(rubric, maxScore)) {
+                    throw new AiProviderFailure.InvalidAnswer("The rubric is missing required tiers or uses the wrong scale.");
+                }
+                return rubric;
+            });
+        } catch (AiProviderFailure e) {
+            logger.warn("Assignment rubric generation failed interactive={} httpStatus={} operational={}",
+                    requester != null, e.getHttpStatus(), e.isOperational());
             return null;
         }
     }
@@ -367,57 +325,5 @@ public class AssignmentRubricService {
 
     private static String formatScore(double score) {
         return java.math.BigDecimal.valueOf(score).stripTrailingZeros().toPlainString();
-    }
-
-    private String callGemini(String prompt) throws Exception {
-        try {
-            return callGeminiEndpoint(geminiApiUrl, prompt);
-        } catch (GeminiHttpException exception) {
-            if (exception.statusCode() != 404
-                    || geminiApiUrl.equals(FALLBACK_GEMINI_API_URL)) {
-                throw exception;
-            }
-            logger.warn("Gemini model endpoint returned 404; retrying rubric generation with {}",
-                    FALLBACK_GEMINI_API_URL);
-            return callGeminiEndpoint(FALLBACK_GEMINI_API_URL, prompt);
-        }
-    }
-
-    private String callGeminiEndpoint(String endpoint, String prompt) throws Exception {
-        Map<String, Object> part = Map.of("text", prompt);
-        Map<String, Object> requestBody = Map.of(
-                "contents", List.of(Map.of("parts", List.of(part))),
-                "generationConfig", Map.of("temperature", 0.3));
-        String requestBodyJson = objectMapper.writeValueAsString(requestBody);
-        String separator = endpoint.contains("?") ? "&" : "?";
-        HttpRequest request = HttpRequest.newBuilder(URI.create(endpoint + separator + "key=" + geminiApiKey))
-                .timeout(GEMINI_REQUEST_TIMEOUT)
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(requestBodyJson))
-                .build();
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() != 200) {
-            String providerMessage = response.body() == null ? "" : response.body().replaceAll("\\s+", " ").trim();
-            if (providerMessage.length() > 300) {
-                providerMessage = providerMessage.substring(0, 300);
-            }
-            throw new GeminiHttpException(response.statusCode(),
-                    "Gemini returned HTTP " + response.statusCode()
-                        + (providerMessage.isBlank() ? "" : ": " + providerMessage));
-        }
-        return response.body();
-    }
-
-    private static final class GeminiHttpException extends Exception {
-        private final int statusCode;
-
-        private GeminiHttpException(int statusCode, String message) {
-            super(message);
-            this.statusCode = statusCode;
-        }
-
-        private int statusCode() {
-            return statusCode;
-        }
     }
 }

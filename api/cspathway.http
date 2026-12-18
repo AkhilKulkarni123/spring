@@ -37,7 +37,7 @@ Content-Type: application/json
 
 ### 3. Station Helper chat
 
-# Ask the Gemini Station Helper a question (Requires Authentication)
+# Ask the Station Helper a question (signed-in user's keys, then school providers)
 POST {{baseUrl}}/api/cs-pathway/chat
 Content-Type: application/json
 

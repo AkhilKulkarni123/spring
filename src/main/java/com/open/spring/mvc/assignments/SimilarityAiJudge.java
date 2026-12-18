@@ -6,13 +6,15 @@ import org.springframework.stereotype.Component;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.open.spring.mvc.aiconnections.AiAnswer;
 import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiPrompt;
 import com.open.spring.mvc.aiconnections.AiProviderFailure;
 import com.open.spring.mvc.person.Person;
 
 /**
  * Asks the AI whether two submissions were copied, through the same AiGradingRouter path as grading:
- * the house model (OCS Intelligence) first, then the teacher's own keys, then the school's. Only the
+ * the requesting teacher's keys, then OCS Intelligence, then the school's keys. Only the
  * two normalized texts are sent, never a name. A reply that isn't the expected JSON gives no
  * verdict rather than an error, so one bad answer doesn't stop a scan.
  */
@@ -38,11 +40,19 @@ class SimilarityAiJudge {
     /**
      * The verdict, or empty when the reply could not be read.
      *
-     * @param teacher whose personal keys the router may use after the house model
+     * @param teacher the authenticated initiator of the scan
      * @throws AiProviderFailure when no AI route answered
      */
     Optional<Verdict> judge(Person teacher, String textA, String textB) {
-        return parse(router.generateInBackground(prompt(textA, textB), teacher));
+        try {
+            return router.generate(AiPrompt.json(prompt(textA, textB)), teacher, text -> {
+                Optional<Verdict> verdict = parse(text);
+                if (verdict.isEmpty()) throw new AiProviderFailure.InvalidAnswer("Invalid similarity verdict.");
+                return verdict;
+            });
+        } catch (AiProviderFailure.InvalidAnswer e) {
+            return Optional.empty();
+        }
     }
 
     static String prompt(String textA, String textB) {
@@ -72,21 +82,13 @@ class SimilarityAiJudge {
 
     /** Reads {"similar": boolean, "score": 0-100, "reason": text}; anything else is empty. */
     Optional<Verdict> parse(String reply) {
-        if (reply == null) {
-            return Optional.empty();
-        }
-        int start = reply.indexOf('{');
-        int end = reply.lastIndexOf('}');
-        if (start < 0 || end <= start) {
-            return Optional.empty();
-        }
         JsonNode json;
         try {
-            json = mapper.readTree(reply.substring(start, end + 1));
-        } catch (Exception e) {
+            json = AiAnswer.jsonObject(mapper, reply);
+        } catch (AiProviderFailure.InvalidAnswer e) {
             return Optional.empty();
         }
-        if (json == null || !json.path("similar").isBoolean()) {
+        if (!json.path("similar").isBoolean()) {
             return Optional.empty();
         }
         JsonNode score = json.path("score");

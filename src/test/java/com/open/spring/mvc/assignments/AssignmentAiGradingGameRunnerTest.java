@@ -6,16 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 import java.net.URI;
 import java.util.HashMap;
@@ -24,11 +20,10 @@ import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.open.spring.mvc.S3uploads.FileHandler;
-import com.open.spring.mvc.aiconnections.AiGradingRouter;
+import com.open.spring.mvc.aiconnections.AiTestProvider;
 import com.open.spring.mvc.person.Person;
 
 /**
@@ -64,17 +59,17 @@ class AssignmentAiGradingGameRunnerTest {
             </script></main></body></html>
             """;
 
-    private final AiGradingRouter router = mock(AiGradingRouter.class);
+    private final AiTestProvider provider = new AiTestProvider();
     private final Person author = student(1L, "student");
     private AssignmentAiGradingService grader;
     private Assignment assignment;
 
     @BeforeEach
     void setUp() throws Exception {
-        grader = spy(new AssignmentAiGradingService(new ObjectMapper(), mock(FileHandler.class), router,
+        grader = spy(new AssignmentAiGradingService(new ObjectMapper(), mock(FileHandler.class), provider.router,
                 "https://github-api.test", "", ""));
         assignment = assignment(1L, "hw-1");
-        when(router.generate(anyString(), any(), anyInt())).thenReturn(SixBandGradingFixtures.completeAssignment());
+        provider.reply(SixBandGradingFixtures.completeAssignment());
     }
 
     @Test
@@ -103,9 +98,7 @@ class AssignmentAiGradingGameRunnerTest {
         var result = grader.grade(linkSubmission(page.toString()));
 
         assertEquals("graded", result.status());
-        ArgumentCaptor<String> prompt = ArgumentCaptor.forClass(String.class);
-        verify(router).generate(prompt.capture(), eq(author), eq(0));
-        String sent = prompt.getValue();
+        String sent = provider.prompt().text();
         assertTrue(sent.contains("WEB PAGE WITH GAME CODE"));
         assertTrue(sent.contains("Four levels I built."));
         assertTrue(sent.contains("export const gameLevelClasses = [GameLevelRpg"));
@@ -126,7 +119,7 @@ class AssignmentAiGradingGameRunnerTest {
         doReturn("class GameLevelA {}").when(grader).fetchStudentSiteScript(URI.create(SITE + "/levels/GameLevelA.js"));
 
         assertEquals("graded", grader.grade(linkSubmission(SITE + "/game")).status());
-        verify(router).generate(org.mockito.ArgumentMatchers.contains("class GameLevelA {}"), eq(author), eq(0));
+        assertTrue(provider.prompt().text().contains("class GameLevelA {}"));
     }
 
     @Test
@@ -135,7 +128,7 @@ class AssignmentAiGradingGameRunnerTest {
                 .when(grader).fetchStudentSiteHtml(any());
 
         assertEquals("graded", grader.grade(linkSubmission(SITE + "/page")).status());
-        verify(router).generate(org.mockito.ArgumentMatchers.contains("Grade this WEB PAGE submission"), eq(author), eq(0));
+        assertTrue(provider.prompt().text().contains("Grade this WEB PAGE submission"));
         verify(grader, never()).fetchStudentSiteScript(any());
     }
 
@@ -178,9 +171,7 @@ class AssignmentAiGradingGameRunnerTest {
         doReturn("class GameLevelRpg {}").when(grader).fetchStudentSiteScript(any());
 
         assertEquals("graded", grader.grade(linkSubmission(root.toString())).status());
-        ArgumentCaptor<String> prompt = ArgumentCaptor.forClass(String.class);
-        verify(router).generate(prompt.capture(), eq(author), eq(0));
-        String sent = prompt.getValue();
+        String sent = provider.prompt().text();
         assertTrue(sent.contains("The submitted page /portfolio only redirects visitors to /portfolio/my-games/; what follows is that page."));
         assertTrue(sent.contains("Four levels I built."));
         assertTrue(sent.contains("LEVEL FILE /portfolio/assets/js/projects/my-games/levels/GameLevelRpg.js:\nclass GameLevelRpg {}"));
@@ -193,8 +184,8 @@ class AssignmentAiGradingGameRunnerTest {
         doReturn(null).when(grader).fetchStudentSiteHtml(URI.create(SITE + "/portfolio/my-games"));
 
         assertEquals("graded", grader.grade(linkSubmission(SITE + "/portfolio")).status());
-        verify(router).generate(org.mockito.ArgumentMatchers.contains(
-                "only redirects visitors to /portfolio/my-games/, which could not be read."), eq(author), eq(0));
+        assertTrue(provider.prompt().text().contains(
+                "only redirects visitors to /portfolio/my-games/, which could not be read."));
     }
 
     @Test
@@ -211,9 +202,7 @@ class AssignmentAiGradingGameRunnerTest {
         doReturn(page).when(grader).fetchStudentSiteHtml(any());
 
         assertEquals("graded", grader.grade(linkSubmission(SITE + "/Portfolio/")).status());
-        ArgumentCaptor<String> prompt = ArgumentCaptor.forClass(String.class);
-        verify(router).generate(prompt.capture(), eq(author), eq(0));
-        String sent = prompt.getValue();
+        String sent = provider.prompt().text();
         assertTrue(sent.contains("PAGE SCRIPT (drawn on the page's canvas):\nconst rctx = document.getElementById(\"r-game\").getContext(\"2d\"); // JULY_4TH_RPG"));
         assertFalse(sent.contains("Hiding the sidebar"));
         assertFalse(sent.contains("exportToGist"));

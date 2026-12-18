@@ -13,7 +13,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.context.annotation.Bean;
@@ -27,8 +26,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-import com.open.spring.mvc.aiconnections.AiHouseModelClient;
 import com.open.spring.mvc.aiconnections.AiHouseSettingsRepository;
+import com.open.spring.mvc.person.Person;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -65,7 +64,7 @@ public class AssignmentAiRegradeService {
     private long initialDelayMs = 60000;
     @Value("${assignments.ai-regrade.interval-ms:300000}")
     private long intervalMs = 300000;
-    // Gemini requests per minute the key allows; the ETA never assumes grading faster than this.
+    // The ETA never assumes grading faster than the configured rate.
     @Value("${assignments.ai-grade.rpm:15}")
     private int gradesPerMinute = 15;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
@@ -75,8 +74,7 @@ public class AssignmentAiRegradeService {
     });
 
     private final AiHouseSettingsRepository nightSettings;
-    private final AiHouseModelClient houseModel;
-    // Rolling average of one overnight (house model) grade, for night-time ETAs.
+    // Includes overnight grades answered by a fallback provider.
     private volatile double avgNightGradeSeconds = 300.0;
 
     public AssignmentAiRegradeService(
@@ -85,20 +83,8 @@ public class AssignmentAiRegradeService {
             SubmissionAiGrader aiGrader,
             SubmissionGradingService gradingService,
             AssignmentRubricService rubricService,
-            JdbcTemplate jdbcTemplate) {
-        this(submissionRepo, assignmentRepo, aiGrader, gradingService, rubricService, jdbcTemplate, null, null);
-    }
-
-    @Autowired
-    public AssignmentAiRegradeService(
-            AssignmentSubmissionJPA submissionRepo,
-            AssignmentJpaRepository assignmentRepo,
-            SubmissionAiGrader aiGrader,
-            SubmissionGradingService gradingService,
-            AssignmentRubricService rubricService,
             JdbcTemplate jdbcTemplate,
-            AiHouseSettingsRepository nightSettings,
-            AiHouseModelClient houseModel) {
+            AiHouseSettingsRepository nightSettings) {
         this.submissionRepo = submissionRepo;
         this.assignmentRepo = assignmentRepo;
         this.aiGrader = aiGrader;
@@ -106,12 +92,11 @@ public class AssignmentAiRegradeService {
         this.rubricService = rubricService;
         this.jdbcTemplate = jdbcTemplate;
         this.nightSettings = nightSettings;
-        this.houseModel = houseModel;
     }
 
     /** During the night window automated grading belongs to the house-first night run with API fallback. */
     public boolean nightWindowOpen() {
-        return nightSettings != null && nightSettings.isNightWindowOpen();
+        return nightSettings.isNightWindowOpen();
     }
 
     /**
@@ -139,7 +124,7 @@ public class AssignmentAiRegradeService {
 
     /**
      * Generates the assignment's AI rubric in the background (if it still isn't ready), then
-     * re-grades anything graded with the default rubric meanwhile. The Gemini call takes ~10s,
+     * re-grades anything graded with the default rubric meanwhile. Generation can take a while,
      * so doing it inside the auto-create request slowed every page view and held a SQLite
      * write lock long enough for a concurrent auto-create to fail with SQLITE_BUSY_SNAPSHOT.
      */
@@ -161,7 +146,7 @@ public class AssignmentAiRegradeService {
                     logger.info("Generated AI rubric for assignment {}", assignmentId);
                 }
             } catch (Exception e) {
-                logger.warn("Background rubric generation failed for assignment {}: {}", assignmentId, e.getMessage());
+                logger.warn("Background rubric generation failed assignment={} failureType={}", assignmentId, e.getClass().getSimpleName());
             }
             runOnce();
         });
@@ -213,7 +198,7 @@ public class AssignmentAiRegradeService {
                 Assignment assignment = assignmentRepo.findById(entry.getKey()).orElse(null);
                 if (assignment != null && !assignment.isClosed() && ensureAiRubric(assignment)) {
                     entry.getValue().stream().filter(submissionId -> !gradingNow.contains(submissionId))
-                            .forEach(submissionId -> regrade(submissionId, assignment, true));
+                            .forEach(submissionId -> gradeOnce(submissionId, assignment, true, false));
                 }
             }
         } catch (Exception e) {
@@ -247,7 +232,7 @@ public class AssignmentAiRegradeService {
      * rubric first if needed), blocking until done. Only queued submissions, so a teacher's
      * final grade can't be replaced from here.
      */
-    public GradeNowResult gradeNow(Long submissionId) {
+    public GradeNowResult gradeNow(Long submissionId, Person requester) {
         if (!gradingNow.add(submissionId)) {
             return new GradeNowResult("busy", "This submission is already being graded.");
         }
@@ -262,10 +247,10 @@ public class AssignmentAiRegradeService {
             if (assignment == null) {
                 return new GradeNowResult("failed", "The submission's assignment no longer exists.");
             }
-            if (!ensureAiRubric(assignment)) {
+            if (!ensureAiRubric(assignment, requester)) {
                 return new GradeNowResult("failed", "Could not generate a rubric for this assignment; try again.");
             }
-            return regrade(submissionId, assignment, true)
+            return graded(gradeOnce(submissionId, assignment, true, false, requester))
                     ? new GradeNowResult("graded", "Graded.")
                     : new GradeNowResult("failed", "The AI grader could not grade it right now; see the server log.");
         } finally {
@@ -314,15 +299,7 @@ public class AssignmentAiRegradeService {
         rows.forEach(row -> byId.put(((Number) row.get("id")).longValue(), row));
         boolean isRunning = running.get();
         long untilNextRun = isRunning ? 0 : Math.max(0, (nextRunAtMillis - System.currentTimeMillis()) / 1000);
-        double perGrade = secondsPerGrade();
-        if (nightWindowOpen()) {
-            // The night run owns grading during this window, including its API fallback.
-            boolean house = houseModel != null && houseModel.isAvailable();
-            isRunning = house && isRunning;
-            untilNextRun = house ? (isRunning ? 0 : untilNextRun)
-                    : Math.max(0, (nightSettings.nightWindowEnd().toEpochMilli() - System.currentTimeMillis()) / 1000);
-            perGrade = house ? avgNightGradeSeconds : perGrade;
-        }
+        double perGrade = nightWindowOpen() ? avgNightGradeSeconds : secondsPerGrade();
         List<QueueEntry> entries = new ArrayList<>();
         for (List<Long> ids : groupByAssignment(rows).values()) {
             for (Long id : ids) {
@@ -393,7 +370,7 @@ public class AssignmentAiRegradeService {
                     ensureAiRubric(assignment);
                 }
                 for (Long submissionId : entry.getValue()) {
-                    if (assignment != null && regrade(submissionId, assignment, false)) {
+                    if (assignment != null && graded(gradeOnce(submissionId, assignment, false, false))) {
                         fixed++;
                     }
                     done++;
@@ -434,20 +411,16 @@ public class AssignmentAiRegradeService {
     }
 
     /** Makes sure the assignment has a usable AI rubric, generating one if needed. */
-    private boolean ensureAiRubric(Assignment assignment) {
-        return ensureAiRubric(assignment, false);
+    boolean ensureAiRubric(Assignment assignment) {
+        return ensureAiRubric(assignment, null);
     }
 
-    /** {@code overnight} generates a missing rubric with the house model only. */
-    boolean ensureAiRubric(Assignment assignment, boolean overnight) {
+    private boolean ensureAiRubric(Assignment assignment, Person requester) {
         if (AssignmentRubricService.isAiRubricReady(assignment.getAiRubric(), assignment.getPoints())) {
             return true;
         }
-        String generated = overnight
-                ? rubricService.generateRubric(assignment.getName(), assignment.getDescription(), null,
-                        assignment.getPoints(), true)
-                : rubricService.generateRubric(assignment.getName(), assignment.getDescription(), null,
-                        assignment.getPoints());
+        String generated = rubricService.generateRubric(assignment.getName(), assignment.getDescription(), null,
+                assignment.getPoints(), requester);
         if (generated == null) {
             logger.info("AI re-grade: rubric for assignment {} still unavailable; will retry", assignment.getId());
             return false;
@@ -459,22 +432,22 @@ public class AssignmentAiRegradeService {
         return true;
     }
 
-    /**
-     * Grades one submission once. {@code flaggedOnly} is the background-job mode: skip it unless it
-     * is still flagged, and clear the flag when it turns out not gradeable. Returns true if graded.
-
-     */
-    private boolean regrade(Long submissionId, Assignment assignment, boolean flaggedOnly) {
-        GradingOutcome outcome = gradeOnce(submissionId, assignment, flaggedOnly, false);
+    private static boolean graded(GradingOutcome outcome) {
         return outcome == GradingOutcome.AI_GRADE_APPLIED || outcome == GradingOutcome.MANUAL_OVERRIDE_KEPT;
     }
 
     /**
      * Grades one submission once and returns the outcome, or null when it was skipped or threw.
      * {@code flaggedOnly} skips it unless it is still flagged, and clears the flag when it turns out
-     * not gradeable. {@code overnight} prefers the house model, then uses the ordinary API cascade.
+     * not gradeable.
      */
     GradingOutcome gradeOnce(Long submissionId, Assignment assignment, boolean flaggedOnly, boolean overnight) {
+        // A manually started batch is still backlog work, not a request to spend the teacher's quota.
+        return gradeOnce(submissionId, assignment, flaggedOnly, overnight, null);
+    }
+
+    private GradingOutcome gradeOnce(Long submissionId, Assignment assignment, boolean flaggedOnly,
+            boolean overnight, Person requester) {
         try {
             AssignmentSubmission submission = submissionRepo.findById(submissionId).orElse(null);
             if (submission == null || (flaggedOnly && !Boolean.TRUE.equals(submission.getNeedsAiRegrade()))) {
@@ -483,7 +456,7 @@ public class AssignmentAiRegradeService {
             // Loaded outside a session, so swap the lazy proxy for the already-loaded assignment.
             submission.setAssignment(assignment);
             long started = System.nanoTime();
-            GradingResult result = overnight ? aiGrader.grade(submission, true) : aiGrader.grade(submission);
+            GradingResult result = aiGrader.grade(submission, requester);
             double seconds = (System.nanoTime() - started) / 1e9;
             if (overnight) {
                 recordNightGradeSeconds(seconds);
@@ -491,8 +464,8 @@ public class AssignmentAiRegradeService {
                 recordGradeSeconds(seconds);
             }
             switch (result.outcome()) {
-                case AI_GRADE_APPLIED, MANUAL_OVERRIDE_KEPT -> logger.info("AI re-grade: submission {} -> {} ({}{})",
-                        submissionId, result.state().aiGrade(), result.outcome(), overnight ? ", overnight" : "");
+                case AI_GRADE_APPLIED, MANUAL_OVERRIDE_KEPT -> logger.info("AI re-grade: submission {} -> {} ({}, overnight={})",
+                        submissionId, result.state().aiGrade(), result.outcome(), overnight);
                 case AI_NOT_GRADEABLE -> {
                     if (flaggedOnly) {
                         gradingService.clearAiRegradeFlag(submissionId, submission.currentRevision());

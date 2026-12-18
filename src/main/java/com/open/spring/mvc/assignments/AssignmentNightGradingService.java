@@ -19,8 +19,8 @@ import com.open.spring.mvc.aiconnections.AiHouseSettingsRepository;
 import jakarta.annotation.PreDestroy;
 
 /**
- * Serial overnight queue: prefers the house model, then uses the existing personal/system API
- * cascade for operational failures. Each item is tried once per night; exhausted work stays saved.
+ * Serial overnight queue: prefers the house model, then uses only school API keys.
+ * Each item is tried once per night; exhausted work stays saved.
  * Missing assignment rubrics use the shared grader's current default until generation succeeds.
  */
 @Service
@@ -94,7 +94,7 @@ public class AssignmentNightGradingService {
         try {
             if (!settings.isNightWindowOpen()) {
                 // A new night retries everything. Not while a manual daytime pass runs, or it would
-                // retry a failing item forever and keep the cloud queue waiting.
+                // retry a failing item forever and keep the daytime queue waiting.
                 if (worker == null) {
                     attempted.clear();
                 }
@@ -173,7 +173,7 @@ public class AssignmentNightGradingService {
             if (assignment == null || assignment.isClosed()) {
                 return Result.SKIPPED;
             }
-            boolean ready = queue.ensureAiRubric(assignment, true);
+            boolean ready = queue.ensureAiRubric(assignment);
             return ready ? Result.RUBRIC : Result.FAILED;
         }
         String key = "S:" + item.id();
@@ -182,7 +182,7 @@ public class AssignmentNightGradingService {
             return Result.SKIPPED;
         }
         // Prefer an assignment rubric; the shared grader uses its current default if none is ready.
-        queue.ensureAiRubric(assignment, true);
+        queue.ensureAiRubric(assignment);
         GradingOutcome outcome = queue.gradeOnce(item.id(), assignment, item.kind() == Kind.QUEUED, true);
         if (outcome == GradingOutcome.AI_GRADE_APPLIED || outcome == GradingOutcome.MANUAL_OVERRIDE_KEPT) {
             return Result.GRADED;
@@ -192,7 +192,7 @@ public class AssignmentNightGradingService {
         }
         if (outcome == GradingOutcome.AI_FAILED || outcome == null) {
             if (item.kind() == Kind.UNGRADED) {
-                // Show it in the queue so the daytime job grades it if the house model can't.
+                // Keep it in the queue for the next daytime run after all providers failed.
                 gradingService.currentState(item.id())
                         .ifPresent(state -> gradingService.flagForAiRegrade(item.id(), state.revision()));
             }

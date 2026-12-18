@@ -57,7 +57,7 @@ Content-Type: application/json
 # @name student
 GET {{baseUrl}}/api/person/get
 
-### 6. Submit revision 1; the AI grades it straight away if it can
+### 6. Submit revision 1; live grading tries the student's keys first, night submissions queue
 
 # @name submission
 POST {{baseUrl}}/api/submissions/submit/{{testAssignment.response.body.$.id}}
@@ -245,6 +245,6 @@ Content-Type: application/json
   "apiKey": ""
 }
 
-### N4. Start a night pass now (house model only; without one it just reports the counts)
+### N4. Start a night pass now (OCS Intelligence, system Gemini, system Groq; never personal keys)
 
 POST {{baseUrl}}/api/night-grading/run-now
