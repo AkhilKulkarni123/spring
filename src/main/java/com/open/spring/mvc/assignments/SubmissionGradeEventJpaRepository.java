@@ -20,4 +20,8 @@ public interface SubmissionGradeEventJpaRepository extends JpaRepository<Submiss
             + "WHERE e.submissionId IN :submissionIds AND e.type IN :types ORDER BY e.id")
     List<Object[]> findTimelineRows(@Param("submissionIds") Collection<Long> submissionIds,
             @Param("types") Collection<SubmissionGradeEventEntity.Type> types);
+
+    /** One kind of event for many submissions, such as when each was first submitted. */
+    List<SubmissionGradeEventEntity> findBySubmissionIdInAndType(Collection<Long> submissionIds,
+            SubmissionGradeEventEntity.Type type);
 }

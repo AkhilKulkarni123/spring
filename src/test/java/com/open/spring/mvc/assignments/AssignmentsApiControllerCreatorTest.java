@@ -131,9 +131,18 @@ class AssignmentsApiControllerCreatorTest {
             List<String> creatorUids,
             List<String> courseCodes,
             Boolean teamTeach) {
+        return autoCreateWithUnit(caller, creatorUids, courseCodes, teamTeach, null);
+    }
+
+    private ResponseEntity<?> autoCreateWithUnit(
+            UserDetails caller,
+            List<String> creatorUids,
+            List<String> courseCodes,
+            Boolean teamTeach,
+            String unit) {
         return controller.autoCreateAssignment(
             "Sample Assignment", CONTENT_URL, "", null, null,
-            null, null, creatorUids, courseCodes, teamTeach, caller);
+            null, null, creatorUids, courseCodes, teamTeach, unit, caller);
     }
 
     @SuppressWarnings("unchecked")
@@ -156,7 +165,7 @@ class AssignmentsApiControllerCreatorTest {
     void aPageDescriptionIsStoredWithoutTheLegacyContentUrlMarker() {
         controller.autoCreateAssignment(
             "Sample Assignment", CONTENT_URL, "  Play the game  ",
-            null, null, null, null, null, null, null, caller("admin", "ROLE_ADMIN"));
+            null, null, null, null, null, null, null, null, caller("admin", "ROLE_ADMIN"));
 
         ArgumentCaptor<Assignment> saved = ArgumentCaptor.forClass(Assignment.class);
         verify(assignmentRepo).save(saved.capture());
@@ -340,6 +349,79 @@ class AssignmentsApiControllerCreatorTest {
         ResponseEntity<?> response = autoCreate(caller("sneaky-student", "ROLE_STUDENT"), null, null, false);
 
         assertEquals(403, response.getStatusCode().value());
+        verify(assignmentRepo, never()).save(any(Assignment.class));
+    }
+
+    @Test
+    void syncUserSetsTheUnitOfANewAssignment() {
+        ResponseEntity<?> response = autoCreateWithUnit(
+            caller("pages-bot", "ROLE_ASSIGNMENT_SYNC"), List.of("AdityaS-2010"), null, false, " 2 ");
+
+        assertEquals(201, response.getStatusCode().value());
+        assertEquals("2", ((AssignmentDto) response.getBody()).getUnit());
+    }
+
+    @Test
+    void syncUserChangesTheUnitOfAnExistingAssignment() {
+        Assignment existing = assignment(10L, "pilot", firstCreator);
+        existing.setContentUrl(CANONICAL_CONTENT_URL);
+        existing.setUnit("1");
+        when(assignmentRepo.findFirstByContentUrlOrderByIdAsc(CANONICAL_CONTENT_URL)).thenReturn(existing);
+
+        ResponseEntity<?> response = autoCreateWithUnit(
+            caller("pages-bot", "ROLE_ASSIGNMENT_SYNC"), List.of("AdityaS-2010"), null, false, "3");
+
+        assertEquals(200, response.getStatusCode().value());
+        assertEquals("3", existing.getUnit());
+        verify(assignmentRepo).save(existing);
+    }
+
+    @Test
+    void syncUserClearsTheUnitWhenThePageDropsIt() {
+        Assignment existing = assignment(10L, "pilot", firstCreator);
+        existing.setContentUrl(CANONICAL_CONTENT_URL);
+        existing.setUnit("1");
+        when(assignmentRepo.findFirstByContentUrlOrderByIdAsc(CANONICAL_CONTENT_URL)).thenReturn(existing);
+
+        ResponseEntity<?> response = autoCreateWithUnit(
+            caller("pages-bot", "ROLE_ASSIGNMENT_SYNC"), List.of("AdityaS-2010"), null, false, "  ");
+
+        assertEquals(200, response.getStatusCode().value());
+        assertNull(existing.getUnit());
+        verify(assignmentRepo).save(existing);
+    }
+
+    @Test
+    void aCallWithoutUnitLeavesTheStoredUnitAlone() {
+        // The browser's call shape: no unit parameter at all.
+        Assignment existing = assignment(10L, "pilot", firstCreator);
+        existing.setContentUrl(CANONICAL_CONTENT_URL);
+        existing.setUnit("1");
+        when(assignmentRepo.findFirstByContentUrlOrderByIdAsc(CANONICAL_CONTENT_URL)).thenReturn(existing);
+
+        autoCreate(caller("admin", "ROLE_ADMIN"), null);
+
+        assertEquals("1", existing.getUnit());
+        verify(assignmentRepo, never()).save(any(Assignment.class));
+    }
+
+    @Test
+    void aStudentCannotSetAUnit() {
+        Person attacker = student(7L, "sneaky-student");
+        when(personRepo.findByUid("sneaky-student")).thenReturn(attacker);
+
+        ResponseEntity<?> response = autoCreateWithUnit(caller("sneaky-student", "ROLE_STUDENT"), null, null, null, "1");
+
+        assertEquals(403, response.getStatusCode().value());
+        verify(assignmentRepo, never()).save(any(Assignment.class));
+    }
+
+    @Test
+    void aTooLongUnitIsRejectedBeforeAnythingIsSaved() {
+        ResponseEntity<?> response = autoCreateWithUnit(
+            caller("pages-bot", "ROLE_ASSIGNMENT_SYNC"), List.of("AdityaS-2010"), null, false, "x".repeat(101));
+
+        assertEquals(400, response.getStatusCode().value());
         verify(assignmentRepo, never()).save(any(Assignment.class));
     }
 

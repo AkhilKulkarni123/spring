@@ -233,6 +233,13 @@ public class SecurityConfig {
                             .hasAnyAuthority("ROLE_TEACHER", "ROLE_ADMIN")
                         // =====================================
 
+                        // ========== LESSON REQUIREMENTS ==========
+                        // Teachers assign "complete N lessons of a unit" and read every assigned student's
+                        // progress, so teachers and admins only (LessonRequirementApiRestController checks too).
+                        .requestMatchers("/api/lesson-requirements", "/api/lesson-requirements/**")
+                            .hasAnyAuthority("ROLE_TEACHER", "ROLE_ADMIN")
+                        // =========================================
+
                         // ========== ASSIGNMENT SUBMISSION ==========
                         // Submission authors must be authenticated before their personal AI keys can be used.
                         .requestMatchers(HttpMethod.POST, "/api/submissions/**").authenticated()

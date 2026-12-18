@@ -76,6 +76,7 @@
     "/api/imports": { "GET": "admin", "POST": "admin" },
     "/api/login-locks": { "GET": "staff", "DELETE": "staff" },
     "/api/lesson-files": { "GET": "signed_in", "PUT": "signed_in" },
+    "/api/lesson-requirements": { "GET": "staff", "POST": "staff", "PUT": "staff", "DELETE": "staff" },
     "/api/pausemenu/score": { "POST": "signed_in" },
     "/api/pausemenu/score/{}": { "DELETE": "admin" },
     "/api/people/bulk": { "GET": "admin", "POST": "admin" },

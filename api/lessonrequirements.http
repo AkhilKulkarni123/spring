@@ -1,0 +1,100 @@
+### Lesson Requirements API Tests
+
+Creates, reads, changes and deletes a lesson requirement with the VS Code REST
+Client. See docs/lesson-requirements-architecture.md.
+
+Select the `local` or `deployed` environment. `baseUrl`, `adminUid`,
+`adminPassword`, `studentUid` and `studentPassword` are the variables
+`grading.http` uses. Set them in the Git-ignored `.vscode/settings.json`.
+
+A unit needs lessons: assignments whose `unit` (such as `java:1`) the Pages
+sync has set. Step 3 lists the units you can use; change `unit` in steps 4, 5
+and 7 to one of them. Set `studentId` below to a real Person id.
+
+@studentId = 1
+
+### 1. Sign in as the teacher
+
+POST {{baseUrl}}/authenticate
+Content-Type: application/json
+
+{
+  "uid": "{{adminUid}}",
+  "password": "{{adminPassword}}"
+}
+
+### 2. List requirements -> 200
+
+GET {{baseUrl}}/api/lesson-requirements
+
+### 3. Units that have lessons -> 200, [{unit, lessonCount}]
+
+GET {{baseUrl}}/api/lesson-requirements/units
+
+### 4. Create "any 1 lesson of Java unit 1" -> 201
+
+# @name requirement
+POST {{baseUrl}}/api/lesson-requirements
+Content-Type: application/json
+
+{
+  "unit": "java:1",
+  "requiredCount": 1,
+  "dueDate": "2027-01-15",
+  "studentIds": [{{studentId}}]
+}
+
+### 5. Ask for more lessons than the unit has -> 400 with the reason
+
+POST {{baseUrl}}/api/lesson-requirements
+Content-Type: application/json
+
+{
+  "unit": "java:1",
+  "requiredCount": 999,
+  "studentIds": [{{studentId}}]
+}
+
+### 6. Progress -> 200, one row per student
+
+GET {{baseUrl}}/api/lesson-requirements/{{requirement.response.body.$.id}}/progress
+
+### 7. Change it to no due date -> 200
+
+PUT {{baseUrl}}/api/lesson-requirements/{{requirement.response.body.$.id}}
+Content-Type: application/json
+
+{
+  "unit": "java:1",
+  "requiredCount": 1,
+  "dueDate": null,
+  "studentIds": [{{studentId}}]
+}
+
+### 8. Sign in as the student
+
+POST {{baseUrl}}/authenticate
+Content-Type: application/json
+
+{
+  "uid": "{{studentUid}}",
+  "password": "{{studentPassword}}"
+}
+
+### 9. A student is refused -> 403
+
+GET {{baseUrl}}/api/lesson-requirements
+
+### 10. Sign in as the teacher again
+
+POST {{baseUrl}}/authenticate
+Content-Type: application/json
+
+{
+  "uid": "{{adminUid}}",
+  "password": "{{adminPassword}}"
+}
+
+### 11. Delete it -> 204
+
+DELETE {{baseUrl}}/api/lesson-requirements/{{requirement.response.body.$.id}}

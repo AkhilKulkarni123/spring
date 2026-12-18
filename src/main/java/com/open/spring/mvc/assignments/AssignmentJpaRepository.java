@@ -38,6 +38,16 @@ public interface AssignmentJpaRepository extends JpaRepository<Assignment, Long>
     @Query("SELECT DISTINCT a FROM AssignmentEntity a LEFT JOIN FETCH a.creators")
     List<Assignment> findAllWithCreators();
 
+    /**
+     * The lessons of one unit (such as "java:2"). Not limited to a course: a unit key already names
+     * its topic, and many unit lessons are not placed in a course's weeks.
+     */
+    List<Assignment> findByUnit(String unit);
+
+    /** Each unit with lessons, and how many: rows of [unit, count]. */
+    @Query("SELECT a.unit, COUNT(a.id) FROM AssignmentEntity a WHERE a.unit IS NOT NULL GROUP BY a.unit")
+    List<Object[]> countLessonsByUnit();
+
     /** Closes the assignment if it is open; returns 0 if it was already closed or doesn't exist. */
     @Modifying(flushAutomatically = true)
     @Query("UPDATE AssignmentEntity a SET a.closedAt = :now, a.closedById = :closedById "

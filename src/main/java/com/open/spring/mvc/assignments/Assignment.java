@@ -165,6 +165,12 @@ Attempt thresholds limit eligibility; they do not guarantee a band. Use correctn
     @Column(name = "team_teach")
     private Boolean teamTeach;
 
+    // The lesson's unit key, such as "java:2" (primary topic and the unit number in its title), set
+    // only by the Pages sync bot; null when the title names no unit. Lesson requirements
+    // (mvc/lessonrequirements) count lessons by unit.
+    @Column(name = "unit")
+    private String unit;
+
     // Optional assignment resource metadata linked to this assignment ID.
     private String resourceType;
     private String resourceUrl;
