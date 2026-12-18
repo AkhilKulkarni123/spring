@@ -59,6 +59,30 @@
             </div>
         </section>
 
+        <!-- Shown to Teachers and Admins. Removing an approval also takes the mentor out of the project's chat. -->
+        <section id="capstoneApproved" class="mb-4" th:if="${approvedCapstoneMentors != null}">
+            <h5>Approved mentors</h5>
+            <div id="capstoneApprovedError" class="alert alert-danger d-none" role="alert"></div>
+            <div id="capstoneApprovedNotice" class="alert d-none" role="status"></div>
+            <p id="capstoneApprovedEmpty" th:classappend="${approvedCapstoneMentors.isEmpty()} ? '' : 'd-none'">No mentors are approved for a project.</p>
+            <div class="table-responsive" th:unless="${approvedCapstoneMentors.isEmpty()}">
+                <table class="table table-sm">
+                    <thead><tr><th>Mentor</th><th>Project</th><th>Approved</th><th>Remove</th></tr></thead>
+                    <tbody>
+                        <tr th:each="approvedMentor : ${approvedCapstoneMentors}"
+                            th:attr="data-person-id=${approvedMentor.personId},data-project=${approvedMentor.project},data-mentor=${approvedMentor.mentor}">
+                            <td th:text="${approvedMentor.mentor}"></td>
+                            <td><a target="_blank" rel="noopener noreferrer" th:href="${capstonePagesUrl + approvedMentor.project}" th:text="${approvedMentor.project}"></a></td>
+                            <td th:text="${approvedMentor.approvedAt}"></td>
+                            <td>
+                                <button type="button" class="btn btn-outline-danger btn-sm" data-capstone-remove>Remove</button>
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
         <!-- Column visibility toggle buttons -->
         <div class="d-flex flex-wrap mb-3">
             <button class="btn btn-secondary toggle-column active" data-column="0">ID#</button>
@@ -210,6 +234,50 @@
                 errorBox.textContent = error.message;
                 errorBox.classList.remove('d-none');
                 buttons.forEach((control) => { control.disabled = false; });
+            }
+        });
+
+        document.getElementById('capstoneApproved')?.addEventListener('click', async (event) => {
+            const button = event.target.closest('[data-capstone-remove]');
+            if (!button) return;
+            const row = button.closest('tr');
+            const errorBox = document.getElementById('capstoneApprovedError');
+            const noticeBox = document.getElementById('capstoneApprovedNotice');
+            if (!window.confirm(`Remove ${row.dataset.mentor} from ${row.dataset.project}? They will also be taken out of the project's team chat.`)) return;
+            noticeBox.classList.add('d-none');
+            errorBox.classList.add('d-none');
+            button.disabled = true;
+            try {
+                const response = await fetch(`/mvc/person/capstones/${row.dataset.personId}/remove`, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json', 'X-Origin': 'client' },
+                    body: JSON.stringify({ project: row.dataset.project }),
+                });
+                if (!response.ok) {
+                    const body = await response.json().catch(() => ({}));
+                    throw new Error(body.message || `The server could not save that (${response.status}).`);
+                }
+                // the answer says what happened to the mentor's place in the project's chat
+                const done = await response.json().catch(() => ({}));
+                const sentences = {
+                    removed: `Removed. ${row.dataset.mentor} was taken out of "${done.group}".`,
+                    kept: `Removed from the project. ${row.dataset.mentor} stays in "${done.group}" because they are still approved for another project that uses it.`,
+                    not_in: `Removed. ${row.dataset.mentor} was not in a chat group for this project.`,
+                };
+                const text = done.warning || sentences[done.groupChat] || 'Removed.';
+                noticeBox.textContent = text;
+                noticeBox.className = `alert ${done.warning ? 'alert-warning' : 'alert-success'}`;
+                const rows = row.parentElement;
+                row.remove();
+                if (!rows.children.length) {
+                    rows.closest('.table-responsive').classList.add('d-none');
+                    document.getElementById('capstoneApprovedEmpty').classList.remove('d-none');
+                }
+            } catch (error) {
+                errorBox.textContent = error.message;
+                errorBox.classList.remove('d-none');
+                button.disabled = false;
             }
         });
 

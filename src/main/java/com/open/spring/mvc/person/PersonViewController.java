@@ -102,6 +102,7 @@ public class PersonViewController {
         }
         if (isCapstoneDecider(authentication)) {
             model.addAttribute("capstoneRequests", repository.pendingCapstoneRequests());
+            model.addAttribute("approvedCapstoneMentors", repository.approvedCapstoneMentors());
             model.addAttribute("capstonePagesUrl", pagesSiteUrl);
         }
         return "person/read";  // Return the template for displaying persons
@@ -529,13 +530,30 @@ public class PersonViewController {
         return decideCapstone(personId, body.get("project"), authentication, false);
     }
 
+    @PostMapping(value = "/capstones/{personId}/remove", consumes = MediaType.APPLICATION_JSON_VALUE, headers = "X-Origin=client")
+    public ResponseEntity<Object> removeCapstoneMentor(@PathVariable Long personId, @RequestBody java.util.Map<String, String> body,
+                                                       Authentication authentication) {
+        String project = body.get("project");
+        return staffCapstoneChange(authentication,
+                () -> repository.removeCapstoneMentor(personId, project, authentication.getName()),
+                () -> removeFromTeamChat(personId, project, authentication.getName()));
+    }
+
     private ResponseEntity<Object> decideCapstone(Long personId, String project, Authentication authentication, boolean approve) {
+        return staffCapstoneChange(authentication,
+                () -> repository.decideCapstoneRequest(personId, project, authentication.getName(), approve),
+                () -> approve ? addToTeamChat(personId, project, authentication.getName()) : ResponseEntity.ok().build());
+    }
+
+    /** Runs a change only a Teacher or Admin may make, then what follows it once it is saved. */
+    private ResponseEntity<Object> staffCapstoneChange(Authentication authentication, Runnable change,
+                                                       java.util.function.Supplier<ResponseEntity<Object>> afterSaved) {
         if (!isCapstoneDecider(authentication)) {
             return new ResponseEntity<>(HttpStatus.FORBIDDEN);
         }
         try {
-            repository.decideCapstoneRequest(personId, project, authentication.getName(), approve);
-            return approve ? addToTeamChat(personId, project, authentication.getName()) : ResponseEntity.ok().build();
+            change.run();
+            return afterSaved.get();
         } catch (IllegalArgumentException invalid) {
             return ResponseEntity.badRequest().body(java.util.Map.of("message", invalid.getMessage()));
         } catch (IllegalStateException refused) {
@@ -568,6 +586,31 @@ public class PersonViewController {
             logger.warn("Capstone mentor not added to a chat group (project={}): {}", project, failed.toString());
             return ResponseEntity.ok(java.util.Map.of("groupChat", "not_added",
                     "warning", "Approved, but the mentor could not be added to the team chat. Add them in Messages."));
+        }
+    }
+
+    /**
+     * After an approval is taken back: takes the mentor out of their project's group chat. The change is already
+     * saved and stands whatever happens here, so a problem is an answer with a warning for the teacher, never an error.
+     */
+    private ResponseEntity<Object> removeFromTeamChat(Long personId, String project, String deciderUid) {
+        CapstoneMentorGroups chats = capstoneMentorGroups.getIfAvailable();
+        if (chats == null) {
+            return ResponseEntity.ok().build();
+        }
+        try {
+            CapstoneMentorGroups.Removal removal = chats.removeMentor(personId, project, deciderUid);
+            java.util.Map<String, Object> answer = new java.util.LinkedHashMap<>();
+            answer.put("groupChat", removal.status().name().toLowerCase(java.util.Locale.ROOT));
+            answer.put("group", removal.group());
+            if (removal.warning() != null) {
+                answer.put("warning", "Removed from the project. " + removal.warning());
+            }
+            return ResponseEntity.ok(answer);
+        } catch (RuntimeException failed) {
+            logger.warn("Capstone mentor not taken out of a chat group (project={}): {}", project, failed.toString());
+            return ResponseEntity.ok(java.util.Map.of("groupChat", "not_removed",
+                    "warning", "Removed from the project, but the mentor could not be taken out of the team chat. Remove them in Messages."));
         }
     }
 
