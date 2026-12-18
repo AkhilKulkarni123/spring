@@ -90,7 +90,7 @@ class AssignmentAiGradingHackWeightsTest {
         assertEquals(0.77, result.grade());
         assertTrue(result.feedback().contains("Weighted Work Attempted: 80.0%"));
         assertTrue(result.feedback().contains("Weighted Score: 70.0%"));
-        assertTrue(geminiPrompt.get().contains("Hack #1 (weight 60.0): Add-Lives Challenge Instructions"));
+        assertTrue(geminiPrompt.get().contains("- \\\"Hack #1\\\" (weight 60.0): Add-Lives Challenge Instructions"));
     }
 
     @Test

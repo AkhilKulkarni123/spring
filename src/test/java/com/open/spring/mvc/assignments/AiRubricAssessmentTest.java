@@ -23,10 +23,31 @@ class AiRubricAssessmentTest {
         assertEquals(attempted * 100, result.attemptedPercent(), 1e-9);
     }
     @ParameterizedTest
-    @CsvSource({".9,.999999", ".88,.949999", ".85,.899999", ".77,.699999", ".66,.499999"})
-    void rejectsBelowThresholdEvenWhenDisplayWouldRoundUp(double band, double attempted) throws Exception {
+    @CsvSource({".9,.999999,.88", ".88,.949999,.85", ".85,.899999,.77", ".77,.699999,.66", ".66,.499999,.55"})
+    void lowersBelowThresholdEvenWhenDisplayWouldRoundUp(double band, double attempted, double eligible) throws Exception {
         var body = json.readTree(response(band, List.of(component("Assignment", attempted, attempted * .8))));
-        assertThrows(IllegalArgumentException.class, () -> AiRubricAssessment.parse(body, List.of()));
+        var result = AiRubricAssessment.parse(body, List.of());
+        assertEquals(eligible, result.band());
+        assertTrue(result.summary().contains("Final AI Grade: " + eligible + "\nGrade lowered from the AI's proposed " + band));
+    }
+    @Test void lowersAnIneligibleBandToTheHighestOneTheWeightedAttemptAllows() throws Exception {
+        var weighted = List.of(new AssignmentRubricService.HackWeight("Hack #1", 20, "Redirect"),
+            new AssignmentRubricService.HackWeight("Hack #2", 20, "Copy"),
+            new AssignmentRubricService.HackWeight("Hack #3", 60, "Levels"));
+        var partial = AiRubricAssessment.parse(json.readTree(response(.77, List.of(component("Hack #1", 1, .5),
+            component("Hack #2", 1, .5), component("Hack #3", .2, .1)))), weighted);
+        assertEquals(52, partial.attemptedPercent());
+        assertEquals(.66, partial.band());
+        assertEquals(2, partial.quality());
+        var little = AiRubricAssessment.parse(json.readTree(response(.66, List.of(component("Hack #1", 0, 0),
+            component("Hack #2", 1, .25), component("Hack #3", 0, 0)))), weighted);
+        assertEquals(.55, little.band());
+        assertTrue(little.summary().contains("does not meet that band's minimum"));
+    }
+    @Test void neverRaisesAnEligibleBand() throws Exception {
+        var result = AiRubricAssessment.parse(json.readTree(response(.66, List.of(component("Assignment", 1, 1)))), List.of());
+        assertEquals(.66, result.band());
+        assertFalse(result.summary().contains("Grade lowered"));
     }
     @ParameterizedTest
     @CsvSource({".88,.950001", ".85,.900001", ".77,.700001", ".66,.500001"})
@@ -47,8 +68,9 @@ class AiRubricAssessmentTest {
         assertEquals(.55, result.band());
     }
     @Test void whollyIncorrectWorkCannotReceiveAnUpperBand() throws Exception {
-        var body = json.readTree(response(.9, List.of(component("Assignment",1,0))));
-        assertThrows(IllegalArgumentException.class, () -> AiRubricAssessment.parse(body,List.of()));
+        var result = AiRubricAssessment.parse(json.readTree(response(.9, List.of(component("Assignment",1,0)))), List.of());
+        assertEquals(.55, result.band());
+        assertTrue(result.summary().contains("because no component earned credit."));
     }
     @Test void weightsComeFromAssignmentAndAttemptIsDistinctFromCorrectness() throws Exception {
         var result = AiRubricAssessment.parse(json.readTree(response(.85,
@@ -67,6 +89,32 @@ class AiRubricAssessmentTest {
             var body = json.readTree(response(.55, components));
             assertThrows(IllegalArgumentException.class, () -> AiRubricAssessment.parse(body, hacks));
         }
+    }
+    /** Gemini's real reply for a GitHub Pages (index.md) submission copied each whole prompt line as the identifier. */
+    @Test void acceptsAComponentNamedByItsWholePromptLine() throws Exception {
+        var weighted = List.of(new AssignmentRubricService.HackWeight("Hack #1", 20, ": Redirect the Home Page"),
+            new AssignmentRubricService.HackWeight("Hack #2", 20, ": Make Your Own Game Project"),
+            new AssignmentRubricService.HackWeight("Hack #3", 60, ": Build and Connect Four Levels"));
+        var result = AiRubricAssessment.parse(json.readTree(response(.77, List.of(
+            component("Hack #1 (weight 20.0): : Redirect the Home Page Point the portfolio's root `index.md` ...", 0, 0),
+            component("Hack #2 (weight 20.0): : Make Your Own Game Project Copy the existing Gamify folder ...", .7, .5),
+            component("Hack #3 (weight 60.0): : Build and Connect Four Levels ... ### Live Review ...", 1, .95)))), weighted);
+        assertEquals(.77, result.band());
+        assertEquals(74, result.attemptedPercent());
+        assertTrue(result.summary().contains("\nHack #1: attempted 0.0%"));
+    }
+    @Test void aPrefixNeverMatchesALongerIdentifierOrTwoAtOnce() {
+        var ten = List.of(new AssignmentRubricService.HackWeight("Hack #1", 50, "One"),
+            new AssignmentRubricService.HackWeight("Hack #10", 50, "Ten"));
+        assertEquals("Hack #10", AiRubricAssessment.component("Hack #10 (weight 50.0): Ten", ten).hack());
+        assertEquals("Hack #1", AiRubricAssessment.component(" Hack #1: One ", ten).hack());
+        assertThrows(IllegalArgumentException.class, () -> AiRubricAssessment.component("Hack #100", ten));
+        assertThrows(IllegalArgumentException.class, () -> AiRubricAssessment.component("Hack", ten));
+        assertThrows(IllegalArgumentException.class, () -> AiRubricAssessment.component("", ten));
+    }
+    @Test void aPrefixedNameStillCountsAsADuplicate() throws Exception {
+        var body = json.readTree(response(.55, List.of(component("Hack #1", 1, 1), component("Hack #1 (weight 60.0): First", 1, 1))));
+        assertThrows(IllegalArgumentException.class, () -> AiRubricAssessment.parse(body, hacks));
     }
     @Test void rejectsOldContractsUnsupportedBandsAndMissingExplanations() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> AiRubricAssessment.parse(json.readTree("{\"score\":0.9}"), List.of()));

@@ -43,13 +43,21 @@ class AssignmentAiGradingPolicyTest {
         assertTrue(result.feedback().contains("Weighted Score: 81.0%"));
         assertTrue(result.feedback().contains("Weighted Work Attempted: 100.0%"));
     }
-    @Test void rejectsIneligibleBandsAndLegacyResultsInsteadOfInventingGrades() throws Exception {
+    @Test void rejectsLegacyAndMalformedResultsInsteadOfInventingGrades() throws Exception {
         var work=work(1,true,false);
         for (String output:List.of("{\"score\":0.9,\"quality\":4,\"feedback\":\"fine\"}",
-                response(.9,List.of(component("Assignment",.99,.9))), "not JSON")) {
+                response(.75,List.of(component("Assignment",1,.9))), "not JSON")) {
             when(router.generate(anyString(),isNull(),eq(0))).thenReturn(output);
             assertEquals("failed",grader.grade(work).status());
         }
+    }
+    @Test void lowersAnIneligibleBandInsteadOfFailing() throws Exception {
+        var work=work(1,true,false);
+        when(router.generate(anyString(),isNull(),eq(0))).thenReturn(response(.9,List.of(component("Assignment",.99,.9))));
+        var result=grader.grade(work);
+        assertEquals("graded",result.status());
+        assertEquals(.88,result.grade());
+        assertTrue(result.feedback().contains("Grade lowered from the AI's proposed 0.9"));
     }
     @Test void policyDistinguishesExemplarFromCompleteAndEncouragesRetries() throws Exception {
         when(router.generate(anyString(),isNull(),eq(0))).thenReturn(completeAssignment());

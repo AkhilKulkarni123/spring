@@ -166,8 +166,16 @@ contract is no longer accepted. This is an internal provider-contract change; pu
 submission API shapes remain unchanged.
 
 `AiRubricAssessment` rejects missing/duplicate/unknown components, invalid fractions,
-earned work exceeding attempted work, unsupported grades, and ineligible bands. It
-calculates weighted attempted/earned percentages using only assignment-owned weights.
+earned work exceeding attempted work, and unsupported grades. It calculates weighted
+attempted/earned percentages using only assignment-owned weights. A proposed band the
+weighted attempted work isn't eligible for is lowered to the highest band it is eligible
+for (and work with no earned credit to 0.55), never raised, and the summary says so; the
+AI often over-estimates on weighted assignments with little visible evidence, and
+rejecting those replies left the work ungraded. The prompt lists each component's identifier
+in quotes (`- "Hack #1" (weight 20.0): ...`); a reply that names a component by its whole
+prompt line still counts when it starts with exactly one identifier followed by a non-letter,
+non-digit (`Hack #10` never counts as `Hack #1`). Unquoted, Gemini returned the whole line,
+and every weighted assignment whose hack headings end in "): Title" failed to grade.
 For an assignment without component weights, one `Assignment` component represents 100%;
 no MCQ/FRQ/code weights are invented. Eligibility is checked before display rounding.
 Malformed configured weights leave work ungraded rather than redistributing its weight.
@@ -196,6 +204,25 @@ new submissions is a separate follow-up. No cross-revision evidence or analytics
 
 No database migration, public API change, new required environment variable, Pages
 frontend change, or overnight-hours change is needed for this update.
+
+### Student site links
+
+A link to a page on a student's site (`<name>.github.io` or `<name>.opencodingsociety.com`)
+is graded from the page's text without scripts or styles (`AssignmentAiGradingService.pageText`).
+Lessons with a Game Runner keep their code in a module script (`const defaultCode = `...`.trim()`
+from Pages' `_includes/runners/game.html`), so `gameRunners` adds each runner's code and the
+level files its `gameLevelClasses` lists, resolved through the page's import map (`@assets/`)
+and read only from the page's own host. Shared engine imports aren't levels and are left out;
+a level that can't be read is marked as such and doesn't stop the grade. Caps: 3 runners,
+8 level files, 8,000 characters a file, 40,000 in all.
+
+A page that only redirects (a content script that does nothing but `location.replace(...)` or
+set `location`, as the lessons' root `index.md` does, or a meta refresh) is graded from the page
+it leads to on the same site, once, and the AI is told where the submitted page leads; when the
+target can't be read, the redirect alone is sent. A page without a Game Runner whose content has
+inline scripts that draw on a canvas (`getContext(`) sends those scripts (up to 3, 30,000
+characters), since those are games written straight into the page; the template's own scripts
+in the content don't draw and stay out. Test: `AssignmentAiGradingGameRunnerTest`.
 
 ## Night grading
 
