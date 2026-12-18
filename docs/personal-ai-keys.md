@@ -77,16 +77,26 @@ October 21, 2026: after integrating current upstream, the complete Spring suite 
 remain intact. The corresponding Pages branch was integrated with `08fd2d85c`; its
 9 AI-profile tests, 5 Gist-profile tests, dependency check, and Makefile build passed.
 
-At WARN, look for `AI provider attempt failed` with the submission ID or task, source,
-cloud provider (if applicable), HTTP status and `fallback`. One failed attempt does not
-mean the whole request failed. On exhaustion, `skipped` lists reasons such as
-`model_unconfigured`, `server_unreachable`, `key_missing`, `duplicate_credential` or
-`output_budget_exceeded`.
+Every AI request writes one `AI route` line from `AiGradingRouter`, which production logs at
+INFO (`logging.level.com.open.spring.mvc.aiconnections.AiGradingRouter=info`). It names the
+task, submission ID when there is one, `mode=live` (the requester's keys come first) or
+`mode=system` (school only), the result and the path, every step in order:
 
-Enable `logging.level.com.open.spring.mvc.aiconnections=INFO` and
-`logging.level.com.open.spring.mvc.assignments.AssignmentAiGradingService=INFO` to see
-submission IDs, provider/source selection, skipped steps, HTTP failure status, timings,
-and grading-validation outcomes. Provider response receipt is not reported as a saved grade.
+```
+AI route task=grading submission=1930 mode=live result=served by=system/groq elapsedMs=1240 path=[personal/gemini:key_missing, personal/groq:key_missing, house:model_unconfigured, system/gemini:http_402(28ms), system/groq:ok(1206ms)]
+```
+
+The line is INFO when the first provider tried answers and WARN when any attempt failed or
+none answered. `result` is `served by=<source/provider>`, `exhausted` (every option skipped or
+failed), `stopped` (a safety refusal, interruption or non-retryable request) or `error`. A step
+shows its skip reason (`model_unconfigured`, `server_unreachable`, `key_missing`,
+`duplicate_credential`, `output_budget_exceeded`) or its outcome and time (`ok`, `http_<status>`,
+`invalid_answer`, `failed` for a timeout or connection problem). A 402 on the last step tried
+means nothing after it was configured, not that fallback was skipped.
+
+Set `logging.level.com.open.spring.mvc.aiconnections.AiGradingRouter=DEBUG` to see each step as
+it happens, and `logging.level.com.open.spring.mvc.assignments.AssignmentAiGradingService=INFO`
+for grading-validation outcomes. Provider response receipt is not reported as a saved grade.
 Enable INFO for `AssignmentSubmissionAPIController` / `AssignmentSubmissionUploadService`
 to also see their completed automatic-grade saves. Root logging can remain WARN.
 Never enable HTTP wire/header logging to troubleshoot keys. These diagnostics deliberately

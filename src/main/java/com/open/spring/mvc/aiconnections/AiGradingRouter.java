@@ -23,7 +23,12 @@ public class AiGradingRouter {
     private static final Logger logger = LoggerFactory.getLogger(AiGradingRouter.class);
 
     private enum Source { PERSONAL, HOUSE, SYSTEM }
-    private record Step(Source source, AiProvider provider) {}
+    private record Step(Source source, AiProvider provider) {
+        String label() {
+            String name = source.name().toLowerCase(Locale.ROOT);
+            return provider == null ? name : name + "/" + provider;
+        }
+    }
     private static final List<Step> ORDER = List.of(
             new Step(Source.PERSONAL, AiProvider.gemini),
             new Step(Source.PERSONAL, AiProvider.groq),
@@ -69,15 +74,17 @@ public class AiGradingRouter {
     /**
      * Pass the authenticated requester for a live action, null for system and backlog work.
      * The reader checks each answer before it wins. It may throw InvalidAnswer to try the next
-     * provider; writes must happen only after this method returns.
+     * provider; writes must happen only after this method returns. Each call logs one "AI route"
+     * line naming the provider that answered, or that none did, with every step in order.
      */
     public <T> T generate(AiPrompt prompt, Person requester, Function<String, T> readAnswer) {
         String task = prompt.kind().name().toLowerCase(Locale.ROOT);
         String submission = MDC.get("aiSubmissionId");
         String context = submission == null ? "task=" + task : "submission=" + submission;
         Long requesterId = requester == null ? null : requester.getId();
+        Route route = new Route("task=" + task + (submission == null ? "" : " submission=" + submission)
+                + " mode=" + (requesterId == null ? "system" : "live"));
         Map<AiProvider, String> attempted = new EnumMap<>(AiProvider.class);
-        List<String> skipped = new ArrayList<>();
         AiProviderFailure last = null;
         for (Step step : ORDER) {
             if (step.source() == Source.PERSONAL && requesterId == null) continue;
@@ -88,8 +95,8 @@ public class AiGradingRouter {
             if (step.source() == Source.HOUSE) {
                 if (house == null || !house.isAvailable()) {
                     String reason = house != null && house.downUntil() != null ? "server_unreachable" : "model_unconfigured";
-                    skipped.add(target + " reason=" + reason);
-                    logger.info("AI provider skipped {} {} reason={}", context, target, reason);
+                    route.skipped(step, reason);
+                    logger.debug("AI provider skipped {} {} reason={}", context, target, reason);
                     continue;
                 }
                 request = () -> house.generate(prompt, requester != null, reply -> readAnswer.apply(reply.text()));
@@ -103,38 +110,96 @@ public class AiGradingRouter {
                         : budget != null && !budget.fits() ? "output_budget_exceeded"
                         : key.equals(attempted.put(provider, key)) ? "duplicate_credential" : null;
                 if (skip != null) {
-                    skipped.add(target + " reason=" + skip);
-                    logger.info("AI provider skipped {} {} reason={}", context, target, skip);
+                    route.skipped(step, skip);
+                    logger.debug("AI provider skipped {} {} reason={}", context, target, skip);
                     continue;
                 }
                 if (budget != null) {
-                    logger.info("AI provider budget {} {} tokens={} compact={}",
+                    logger.debug("AI provider budget {} {} tokens={} compact={}",
                             context, target, budget.maxCompletionTokens(), budget.compact());
                 }
                 request = () -> readAnswer.apply(client.generate(provider, key, prompt));
             }
             long started = System.nanoTime();
-            logger.info("AI provider request started {} {}", context, target);
+            logger.debug("AI provider request started {} {}", context, target);
             try {
                 T answer = request.get();
-                logger.info("AI provider response received {} {} elapsedMs={}",
+                logger.debug("AI provider response received {} {} elapsedMs={}",
                         context, target, (System.nanoTime() - started) / 1_000_000);
+                route.answered(step, started);
                 return answer;
             } catch (AiProviderFailure e) {
-                logger.warn("AI provider attempt failed {} {} httpStatus={} fallback={} failureType={} elapsedMs={}",
-                        context, target, e.getHttpStatus(), e.isOperational(), e.getClass().getSimpleName(),
-                        (System.nanoTime() - started) / 1_000_000);
-                if (!e.isOperational()) throw e;
+                logger.debug("AI provider attempt failed {} {} httpStatus={} fallback={} failureType={}",
+                        context, target, e.getHttpStatus(), e.isOperational(), e.getClass().getSimpleName());
+                route.failed(step, e, started);
+                if (!e.isOperational()) {
+                    route.stopped("stopped");
+                    throw e;
+                }
                 last = e;
+            } catch (RuntimeException e) {
+                route.failed(step, e, started);
+                route.stopped("error");
+                throw e;
             }
         }
-        logger.warn("AI {} exhausted credentials {}; skipped={}", task, context, skipped);
+        route.stopped("exhausted");
         if (last instanceof AiProviderFailure.InvalidAnswer) throw last;
         throw new AiProviderFailure(true, switch (prompt.kind()) {
             case GRADING -> "No configured AI credential could complete grading. Your submission remains saved for review.";
             case RUBRIC -> "No configured AI provider could generate the rubric.";
             default -> last == null ? "AI is not configured on the server." : "No configured AI provider could answer.";
         }, last == null ? 0 : last.getHttpStatus());
+    }
+
+    /**
+     * The steps one request took, logged once at the end: INFO when the first provider tried
+     * answered, WARN when any attempt failed or none answered. Never holds keys, prompts,
+     * answers or exception messages.
+     */
+    private static final class Route {
+        private final String header;
+        private final long started = System.nanoTime();
+        private final List<String> path = new ArrayList<>();
+        private boolean attemptFailed;
+
+        Route(String header) {
+            this.header = header;
+        }
+
+        void skipped(Step step, String reason) {
+            path.add(step.label() + ":" + reason);
+        }
+
+        void answered(Step step, long since) {
+            path.add(step.label() + ":ok(" + elapsedMs(since) + "ms)");
+            write(attemptFailed, "served by=" + step.label());
+        }
+
+        void failed(Step step, RuntimeException failure, long since) {
+            attemptFailed = true;
+            String outcome = failure instanceof AiProviderFailure.InvalidAnswer ? "invalid_answer"
+                    : !(failure instanceof AiProviderFailure provider) ? failure.getClass().getSimpleName()
+                    : provider.getHttpStatus() > 0 ? "http_" + provider.getHttpStatus() : "failed";
+            path.add(step.label() + ":" + outcome + "(" + elapsedMs(since) + "ms)");
+        }
+
+        /** Nothing answered: exhausted, stopped by a non-retryable failure, or an unexpected error. */
+        void stopped(String result) {
+            write(true, result);
+        }
+
+        private void write(boolean warn, String result) {
+            if (warn) {
+                logger.warn("AI route {} result={} elapsedMs={} path={}", header, result, elapsedMs(started), path);
+            } else {
+                logger.info("AI route {} result={} elapsedMs={} path={}", header, result, elapsedMs(started), path);
+            }
+        }
+
+        private static long elapsedMs(long since) {
+            return (System.nanoTime() - since) / 1_000_000;
+        }
     }
 
     private String credential(Step step, Long requesterId) {

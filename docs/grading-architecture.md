@@ -252,7 +252,9 @@ the school's server. Another configured house server occupies the same slot. The
 controls automatic passes, not model availability. Interactive house requests share the
 task's existing timeout across primary, optional backup and JSON-mode retry. Background requests use
 the configured house timeout per request. Cloud attempts have their own timeouts, so a
-full route can take longer. See [provider diagnostics](personal-ai-keys.md#targeted-diagnostics).
+full route can take longer. Every request logs one `AI route` line naming who answered it, or
+that none did, with each step's skip reason or outcome in order (`docker compose logs web | grep 'AI route'`).
+See [provider diagnostics](personal-ai-keys.md#targeted-diagnostics).
 
 ## Night grading
 

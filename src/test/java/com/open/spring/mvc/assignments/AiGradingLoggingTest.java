@@ -29,10 +29,11 @@ class AiGradingLoggingTest {
             logs.logger.setLevel(Level.WARN);
             assertThrows(AiProviderFailure.class, () -> router.generate(AiPrompt.grading("PRIVATE_WORK", 9), student(1L, "alice")));
             String output = logs.output();
-            assertTrue(output.contains("httpStatus=402"));
-            assertTrue(output.contains("source=personal provider=groq reason=key_missing"));
-            assertTrue(output.contains("source=system provider=gemini reason=duplicate_credential"));
-            assertTrue(output.contains("source=system provider=groq reason=output_budget_exceeded"));
+            assertTrue(output.contains("AI route task=grading mode=live result=exhausted"));
+            assertTrue(output.contains("personal/gemini:http_402("));
+            assertTrue(output.contains("personal/groq:key_missing, house:model_unconfigured"));
+            assertTrue(output.contains("system/gemini:duplicate_credential"));
+            assertTrue(output.contains("system/groq:output_budget_exceeded"));
             assertFalse(output.contains("PRIVATE_"));
         }
     }
@@ -50,11 +51,38 @@ class AiGradingLoggingTest {
         try (var logs = new Capture(AiGradingRouter.class)) {
             var router = new AiGradingRouter(connections, client, "system-key", "");
             assertEquals("PRIVATE_RESPONSE", router.generate(prompt, author));
+            assertEquals(1, logs.appender.list.size());
+            assertEquals(Level.WARN, logs.appender.list.getFirst().getLevel());
             String output = logs.output();
-            assertTrue(output.contains("source=personal provider=gemini httpStatus=429 fallback=true"));
-            assertTrue(output.contains("source=system provider=gemini"));
-            assertTrue(output.contains("reason=key_missing"));
+            assertTrue(output.contains("result=served by=system/gemini"));
+            assertTrue(output.contains("path=[personal/gemini:http_429("));
+            assertTrue(output.contains("personal/groq:key_missing, house:model_unconfigured, system/gemini:ok("));
             assertFalse(output.contains("PRIVATE_")); assertFalse(output.contains("system-key"));
+        }
+    }
+
+    @Test void firstProviderAnsweringLogsOneInfoLineNamingIt() {
+        var provider = new AiTestProvider();
+        provider.reply("answer");
+        MDC.put("aiSubmissionId", "1930");
+        try (var logs = new Capture(AiGradingRouter.class)) {
+            assertEquals("answer", provider.router.generate(AiPrompt.grading("prompt", 0), null));
+            assertEquals(1, logs.appender.list.size());
+            assertEquals(Level.INFO, logs.appender.list.getFirst().getLevel());
+            assertTrue(logs.output().startsWith("AI route task=grading submission=1930 mode=system result=served by=system/gemini"));
+            assertTrue(logs.output().contains("path=[house:model_unconfigured, system/gemini:ok("));
+        } finally { MDC.remove("aiSubmissionId"); }
+    }
+
+    @Test void refusalLogsStoppedAtWarn() {
+        var provider = new AiTestProvider();
+        provider.fail(new AiProviderFailure(false, "PRIVATE_REFUSAL", 403));
+        try (var logs = new Capture(AiGradingRouter.class)) {
+            assertThrows(AiProviderFailure.class, () -> provider.router.generate(AiPrompt.text("prompt"), null));
+            assertEquals(Level.WARN, logs.appender.list.getFirst().getLevel());
+            assertTrue(logs.output().contains("result=stopped"));
+            assertTrue(logs.output().contains("system/gemini:http_403("));
+            assertFalse(logs.output().contains("PRIVATE_"));
         }
     }
     @Test void invalidOutputExplainsRejectedFieldsWithoutLoggingStudentContent() throws Exception {
